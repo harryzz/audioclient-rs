@@ -27,9 +27,12 @@ use crate::aidl::android::media::audio::common::{
     AudioConfig::AudioConfig,
     AudioConfigBase::AudioConfigBase,
     AudioContentType::AudioContentType,
+    AudioEncapsulationMode::AudioEncapsulationMode,
     AudioFormatDescription::AudioFormatDescription,
     AudioFormatType::AudioFormatType,
+    AudioOffloadInfo::AudioOffloadInfo,
     AudioSource::AudioSource,
+    AudioStreamType::AudioStreamType,
     AudioUsage::AudioUsage,
     PcmType::PcmType,
 };
@@ -80,6 +83,18 @@ fn with_binder<R>(h: Handle, f: impl FnOnce(&rsbinder::Strong<dyn IAudioTrack>) 
 
 // ── AudioFlinger service ───────────────────────────────────────────────────────
 
+/// Ensure the binder ProcessState is initialized (idempotent). A host that already
+/// manages binder will have done this; calling again is harmless.
+fn ensure_binder() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if let Err(e) = rsbinder::ProcessState::init_default() {
+            log::warn!("audioclient: ProcessState::init_default: {e:?}");
+        }
+        rsbinder::ProcessState::start_thread_pool();
+    });
+}
+
 fn flinger() -> Option<rsbinder::Strong<dyn IAudioFlingerService>> {
     match rsbinder::hub::get_interface::<dyn IAudioFlingerService>("media.audio_flinger") {
         Ok(s) => Some(s),
@@ -121,10 +136,38 @@ fn channel_layout(channels: u32) -> ChannelLayout {
     use crate::aidl::android::media::audio::common::AudioChannelLayout as cl;
     ChannelLayout::LayoutMask(if channels >= 2 { cl::LAYOUT_STEREO } else { cl::LAYOUT_MONO })
 }
+fn config_base(sample_rate: u32, channels: u32) -> AudioConfigBase {
+    AudioConfigBase {
+        r#sampleRate: sample_rate as i32,
+        r#channelMask: channel_layout(channels),
+        r#format: pcm_f32(),
+    }
+}
+/// A *valid* AudioOffloadInfo. `AudioConfig`'s field is non-nullable and the server
+/// always converts it; the rsbinder `Default` sets `streamType/usage/encapsulationMode
+/// = INVALID`, which `aidl2legacy_AudioOffloadInfo` rejects (BAD_VALUE). We don't
+/// offload, so any consistent valid value works.
+fn offload_info(sample_rate: u32, channels: u32) -> AudioOffloadInfo {
+    AudioOffloadInfo {
+        r#base: config_base(sample_rate, channels),
+        r#streamType: AudioStreamType::MUSIC,
+        r#bitRatePerSecond: 0,
+        r#durationUs: 0,
+        r#hasVideo: false,
+        r#isStreaming: true,
+        r#bitWidth: 16,
+        r#offloadBufferSize: 0,
+        r#usage: AudioUsage::UNKNOWN,
+        r#encapsulationMode: AudioEncapsulationMode::NONE,
+        r#contentId: 0,
+        r#syncId: 0,
+    }
+}
 
 // ── Public ops (delegated to from lib.rs `imp`) ────────────────────────────────
 
 pub fn open_output(cfg: OutputConfig) -> Handle {
+    ensure_binder();
     let Some(af) = flinger() else { return 0 };
     let channels = cfg.channels.max(1);
     let frame_size = (channels * 4) as usize; // PCM F32
@@ -138,13 +181,9 @@ pub fn open_output(cfg: OutputConfig) -> Handle {
             r#tags: Vec::new(),
         },
         r#config: AudioConfig {
-            r#base: AudioConfigBase {
-                r#sampleRate: cfg.sample_rate as i32,
-                r#channelMask: channel_layout(channels),
-                r#format: pcm_f32(),
-            },
+            r#base: config_base(cfg.sample_rate, channels),
+            r#offloadInfo: offload_info(cfg.sample_rate, channels),
             r#frameCount: 0, // let the server pick the buffer size
-            ..Default::default()
         },
         r#clientInfo: AudioClient { r#clientTid: 0, r#attributionSource: Default::default() },
         r#sharedBuffer: None,

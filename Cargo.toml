@@ -31,3 +31,7 @@ libc        = "0.2"
 
 [build-dependencies]
 rsbinder-aidl = { git = "https://github.com/hiking90/rsbinder", rev = "5e999e04a" }
+
+# For the on-device example (`examples/af_probe.rs`) — routes crate logs to logcat.
+[target.'cfg(target_os = "android")'.dev-dependencies]
+android_logger = "0.13"
