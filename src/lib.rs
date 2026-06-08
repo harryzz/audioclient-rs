@@ -16,15 +16,17 @@
 //! - **Privileged context** — AudioFlinger permission checks require a system uid /
 //!   sepolicy domain the caller must already have.
 //!
-//! ## Status
-//! Both planes are implemented and compile for aarch64-android:
-//! - data plane — the `audio_track_cblk_t` ring proxy ([`cblk`]), unit-tested on desktop;
-//! - control plane — `open_output` does `IAudioFlingerService.createTrack` → `getCblk` →
-//!   mmap → [`cblk::ClientProxy`] → `start`/`stop`/`write`.
+//! ## Status — device-verified (Android 15, wart `--no-art`)
+//! Both planes work on real hardware:
+//! - **Output** — `open_output` → `IAudioFlingerService.createTrack` → `getCblk` → mmap →
+//!   [`cblk::ClientProxy`] → `start`/`write`; audible.
+//! - **Capture** — `open_input` → `createRecord` → `IAudioRecord` (16-bit mic → f32) →
+//!   the cblk ring; reads live PCM.
+//! - **Data plane** — the `audio_track_cblk_t` ring proxy ([`cblk`]) at the real ABI
+//!   offsets; unit-tested on desktop.
 //!
-//! Not yet verified on a device (createTrack needs a live audioserver + a privileged
-//! context). Output (`AudioTrack`) is wired; input (`createRecord`/`AudioRecord`),
-//! `set_volume`, and `get_timestamp` are the symmetric follow-ups.
+//! Follow-ups: `pause`/`flush`, `get_timestamp` (clock model), per-track `set_volume`,
+//! `set_output_device`, track-invalidation restore.
 
 /// The `audio_track_cblk_t` shared-ring client proxy (AudioFlinger data plane).
 pub mod cblk;

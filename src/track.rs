@@ -3,9 +3,10 @@
 //! Mirrors the field values native `AudioTrack::createTrack_l` sends
 //! (frameworks/av/media/libaudioclient/AudioTrack.cpp).
 //!
-//! Status: compiles; NOT yet verified on a device (createTrack needs a live
-//! audioserver + a privileged context). Output path implemented; input
-//! (`createRecord` / `IAudioRecord`) is the symmetric follow-up.
+//! Status: device-verified under wart `--no-art`. Output (`createTrack` →
+//! `IAudioTrack`) is audible; input (`createRecord` → `IAudioRecord`, 16-bit mic →
+//! f32) reads live PCM. The capture response hands back the cblk + buffers regions
+//! directly (no `getCblk` round-trip).
 
 use std::collections::HashMap;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -16,10 +17,13 @@ use crate::{Handle, InputConfig, OutputConfig};
 
 use crate::aidl::android::media::{
     AudioClient::AudioClient,
+    CreateRecordRequest::CreateRecordRequest,
     CreateTrackRequest::CreateTrackRequest,
     IAudioFlingerService::IAudioFlingerService,
+    IAudioRecord::IAudioRecord,
     IAudioTrack::IAudioTrack,
     IAudioTrackCallback::{BnAudioTrackCallback, IAudioTrackCallbackAsyncService},
+    SharedFileRegion::SharedFileRegion,
 };
 use crate::aidl::android::media::audio::common::{
     AudioAttributes::AudioAttributes,
@@ -43,23 +47,63 @@ const AUDIO_SESSION_ALLOCATE: i32 = 0; // AUDIO_SESSION_ALLOCATE — server allo
 
 // ── Track registry ───────────────────────────────────────────────────────────
 
-struct Track {
-    _binder: rsbinder::Strong<dyn IAudioTrack>,
-    _fd: OwnedFd,            // keeps the mmap fd alive
-    map_addr: *mut libc::c_void,
-    map_len: usize,
-    proxy: ClientProxy,
+/// The per-stream binder — an output track or an input record (distinct AIDL ifaces
+/// with different `start` signatures).
+enum Endpoint {
+    Out(rsbinder::Strong<dyn IAudioTrack>),
+    In(rsbinder::Strong<dyn IAudioRecord>),
 }
-// SAFETY: the mmap pointer is stable for the Track's lifetime; access is serialized
+
+/// One mmap'd shared region, kept alive (with its fd) for the stream's lifetime and
+/// unmapped on drop. Output = one region (cblk + buffer contiguous). Capture = the
+/// cblk region plus, when the server hands one back, a separate buffers region.
+struct Mapping {
+    addr: *mut libc::c_void,
+    len: usize,
+    _fd: OwnedFd,
+}
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        if !self.addr.is_null() {
+            unsafe { libc::munmap(self.addr, self.len) };
+        }
+    }
+}
+
+struct Track {
+    _binder: Endpoint,
+    _maps: Vec<Mapping>,
+    proxy: ClientProxy,
+    /// Capture wire format is 16-bit PCM (the mic input profile); `read` converts it
+    /// to f32. Output tracks are f32 (`false`).
+    read_i16: bool,
+}
+// SAFETY: the mmap pointers are stable for the Track's lifetime; access is serialized
 // through the registry mutex + a single client thread (the AudioFlinger ring contract).
 unsafe impl Send for Track {}
 
-impl Drop for Track {
-    fn drop(&mut self) {
-        if !self.map_addr.is_null() {
-            unsafe { libc::munmap(self.map_addr, self.map_len) };
-        }
+/// mmap a `SharedFileRegion` (fd + offset + size) read/write. Returns the base pointer
+/// and the owning [`Mapping`] (munmaps + closes the fd on drop).
+fn mmap_region(region: SharedFileRegion) -> Option<(*mut u8, Mapping)> {
+    let size = region.r#size as usize;
+    let offset = region.r#offset as i64;
+    let fd: OwnedFd = region.r#fd?.into();
+    // SAFETY: shared region from the server; mapped the same way AudioFlinger maps it.
+    let addr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            size,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fd.as_raw_fd(),
+            offset,
+        )
+    };
+    if addr == libc::MAP_FAILED {
+        log::warn!("audioclient: mmap failed (size={size} off={offset})");
+        return None;
     }
+    Some((addr as *mut u8, Mapping { addr, len: size, _fd: fd }))
 }
 
 type Registry = Mutex<(u32, HashMap<u32, Track>)>;
@@ -78,7 +122,7 @@ fn with_proxy<R>(h: Handle, f: impl FnOnce(&mut ClientProxy) -> R) -> Option<R> 
     let mut g = registry().lock().ok()?;
     g.1.get_mut(&h).map(|t| f(&mut t.proxy))
 }
-fn with_binder<R>(h: Handle, f: impl FnOnce(&rsbinder::Strong<dyn IAudioTrack>) -> R) -> Option<R> {
+fn with_endpoint<R>(h: Handle, f: impl FnOnce(&Endpoint) -> R) -> Option<R> {
     let g = registry().lock().ok()?;
     g.1.get(&h).map(|t| f(&t._binder))
 }
@@ -256,40 +300,19 @@ fn map_track(
         other => { log::warn!("audioclient: getCblk failed: {other:?}"); return None; }
     };
     let size = region.r#size as usize;
-    let offset = region.r#offset as i64;
-    let fd: OwnedFd = region.r#fd?.into();
-
     // The buffer immediately follows the control block at a FIXED offset
     // (AudioTrack.cpp: `buffers = cblk + 1` == `cblk + sizeof(audio_track_cblk_t)`).
     // Do NOT derive the cblk size by subtracting frameCount*frameSize — the server's
     // ring may be larger than frameCount frames, which would mis-place every field.
-    let cblk_size = crate::cblk::CBLK_SIZE;
-    if size <= cblk_size {
-        log::warn!("audioclient: getCblk region ({size}) <= cblk ({cblk_size})");
+    if size <= crate::cblk::CBLK_SIZE {
+        log::warn!("audioclient: getCblk region ({size}) <= cblk ({})", crate::cblk::CBLK_SIZE);
         return None;
     }
+    let (base, mapping) = mmap_region(region)?;
+    let buffers = unsafe { base.add(crate::cblk::CBLK_SIZE) };
+    let proxy = ClientProxy::new(base, crate::cblk::CBLK_SIZE, buffers, frame_count, frame_size, is_out);
 
-    // SAFETY: mmap the shared region read/write (the producer writes both the data
-    // ring and the write counter; AudioFlinger maps it the same way).
-    let addr = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            size,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED,
-            fd.as_raw_fd(),
-            offset,
-        )
-    };
-    if addr == libc::MAP_FAILED {
-        log::warn!("audioclient: mmap failed (size={size} off={offset})");
-        return None;
-    }
-    let base = addr as *mut u8;
-    let buffers = unsafe { base.add(cblk_size) };
-    let proxy = ClientProxy::new(base, cblk_size, buffers, frame_count, frame_size, is_out);
-
-    Some(Track { _binder: binder, _fd: fd, map_addr: addr, map_len: size, proxy })
+    Some(Track { _binder: Endpoint::Out(binder), _maps: vec![mapping], proxy, read_i16: false })
 }
 
 pub fn write(track: Handle, pcm: &[f32]) -> usize {
@@ -299,37 +322,138 @@ pub fn write(track: Handle, pcm: &[f32]) -> usize {
 }
 
 pub fn open_input(cfg: InputConfig) -> Handle {
-    // TODO: symmetric to open_output via IAudioFlingerService.createRecord →
-    // IAudioRecord (CreateRecordRequest). Same getCblk→mmap→ClientProxy(is_out=false).
-    log::warn!("audioclient::open_input {cfg:?} — createRecord path not yet implemented");
-    0
+    ensure_binder();
+    let Some(af) = flinger() else { return 0 };
+    let channels = cfg.channels.max(1);
+    let frame_size = (channels * 2) as usize; // PCM 16-bit (the mic input profile; F32
+                                              // input is rejected — getInputForAttr -38)
+
+    // 16-bit input config (sampleRate + input channel layout + PCM_16_BIT).
+    let config = AudioConfigBase {
+        r#sampleRate: cfg.sample_rate as i32,
+        r#channelMask: channel_layout(channels),
+        r#format: AudioFormatDescription {
+            r#type: AudioFormatType::PCM,
+            r#pcm: PcmType::INT_16_BIT,
+            r#encoding: String::new(),
+        },
+    };
+
+    // CreateRecordRequest mirrors createTrack but carries an `AudioConfigBase` (no
+    // offloadInfo) and the *source* in the attributes; the response hands back the
+    // cblk + buffers regions directly (no getCblk round-trip).
+    let req = CreateRecordRequest {
+        r#attr: AudioAttributes {
+            r#contentType: AudioContentType::UNKNOWN,
+            r#usage: AudioUsage::UNKNOWN,
+            r#source: AudioSource(cfg.source), // AUDIO_SOURCE_* (MIC=1, VOICE_COMMUNICATION=7)
+            r#flags: 0,
+            r#tags: Vec::new(),
+        },
+        r#config: config,
+        r#clientInfo: AudioClient { r#clientTid: -1, r#attributionSource: attribution_source() },
+        r#riid: AUDIO_SESSION_ALLOCATE, // AUDIO_UNIQUE_ID_ALLOCATE == 0 (server allocates)
+        r#maxSharedAudioHistoryMs: 0,
+        r#flags: 0, // AUDIO_INPUT_FLAG_NONE
+        r#frameCount: 0,
+        r#notificationFrameCount: 0,
+        r#selectedDeviceId: 0,
+        r#sessionId: AUDIO_SESSION_ALLOCATE,
+    };
+
+    let resp = match af.r#createRecord(&req) {
+        Ok(r) => r,
+        Err(e) => { log::warn!("audioclient: createRecord failed: {e:?}"); return 0; }
+    };
+    let Some(record) = resp.r#audioRecord else {
+        log::warn!("audioclient: createRecord returned no IAudioRecord");
+        return 0;
+    };
+    let frame_count = resp.r#frameCount as usize;
+    if frame_count == 0 {
+        log::warn!("audioclient: createRecord returned frameCount=0");
+        return 0;
+    }
+    let Some(cblk_region) = resp.r#cblk else {
+        log::warn!("audioclient: createRecord returned no cblk region");
+        return 0;
+    };
+    let Some((cblk_base, cblk_map)) = mmap_region(cblk_region) else { return 0 };
+    let mut maps = vec![cblk_map];
+    // The capture buffer is a *separate* region; when the server omits it, it sits
+    // immediately after the control block (AudioRecord.cpp: `buffers = cblk + 1`).
+    let buffers = match resp.r#buffers {
+        Some(buf_region) => match mmap_region(buf_region) {
+            Some((b, m)) => { maps.push(m); b }
+            None => return 0,
+        },
+        None => unsafe { cblk_base.add(crate::cblk::CBLK_SIZE) },
+    };
+    let proxy = ClientProxy::new(
+        cblk_base, crate::cblk::CBLK_SIZE, buffers, frame_count, frame_size, /*is_out=*/ false,
+    );
+    let h = insert(Track { _binder: Endpoint::In(record), _maps: maps, proxy, read_i16: true });
+    log::info!(
+        "audioclient: input record {h} ready — frameCount={frame_count} rate={} ch={channels} source={}",
+        resp.r#sampleRate, cfg.source,
+    );
+    h
 }
 
 pub fn read(capture: Handle, max_frames: u32) -> Vec<f32> {
-    with_proxy(capture, |p| {
-        let fs = p.frame_size();
-        let mut bytes = vec![0u8; max_frames as usize * fs];
-        let frames = p.read(&mut bytes, max_frames as usize);
-        let n_samples = frames * fs / 4;
-        let mut out = vec![0f32; n_samples];
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr() as *mut u8, n_samples * 4);
+    let mut g = match registry().lock() {
+        Ok(g) => g,
+        Err(_) => return Vec::new(),
+    };
+    let Some(t) = g.1.get_mut(&capture) else { return Vec::new() };
+    let read_i16 = t.read_i16;
+    let fs = t.proxy.frame_size();
+    let mut bytes = vec![0u8; max_frames as usize * fs];
+    let frames = t.proxy.read(&mut bytes, max_frames as usize);
+    drop(g);
+
+    let n_bytes = frames * fs;
+    if read_i16 {
+        // 16-bit PCM wire → f32 in [-1, 1].
+        let n = n_bytes / 2;
+        let mut out = vec![0f32; n];
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = i16::from_le_bytes([bytes[i * 2], bytes[i * 2 + 1]]) as f32 / 32768.0;
         }
         out
-    })
-    .unwrap_or_default()
+    } else {
+        let n = n_bytes / 4;
+        let mut out = vec![0f32; n];
+        // f32 little-endian == native bytes on aarch64.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr() as *mut u8, n * 4);
+        }
+        out
+    }
 }
 
 pub fn start(track: Handle) -> bool {
-    with_binder(track, |b| match b.r#start() {
-        Ok(0) => true,
-        other => { log::warn!("audioclient: IAudioTrack.start {other:?}"); false }
+    with_endpoint(track, |e| match e {
+        Endpoint::Out(b) => match b.r#start() {
+            Ok(0) => true,
+            other => { log::warn!("audioclient: IAudioTrack.start {other:?}"); false }
+        },
+        // IAudioRecord.start(syncEvent, triggerSession): SYNC_EVENT_NONE=0,
+        // AUDIO_SESSION_NONE=0 — a plain (non-synchronized) capture start.
+        Endpoint::In(b) => match b.r#start(0, 0) {
+            Ok(()) => true,
+            Err(e) => { log::warn!("audioclient: IAudioRecord.start {e:?}"); false }
+        },
     })
     .unwrap_or(false)
 }
 
 pub fn stop(track: Handle) -> bool {
-    with_binder(track, |b| b.r#stop().is_ok()).unwrap_or(false)
+    with_endpoint(track, |e| match e {
+        Endpoint::Out(b) => b.r#stop().is_ok(),
+        Endpoint::In(b) => b.r#stop().is_ok(),
+    })
+    .unwrap_or(false)
 }
 
 pub fn close(track: Handle) {
