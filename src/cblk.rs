@@ -1,0 +1,389 @@
+//! The `audio_track_cblk_t` shared-memory ring proxy — the client side of
+//! AudioFlinger's data plane (what native `AudioTrack`/`AudioRecord` drive),
+//! ported from AOSP `frameworks/av`:
+//!   - `include/private/media/AudioTrackShared.h` (the `audio_track_cblk_t` layout)
+//!   - `media/libaudioclient/AudioTrackShared.cpp` (`ClientProxy::obtain/releaseBuffer`)
+//!
+//! ## Layout robustness
+//! The real `audio_track_cblk_t` embeds version-specific C++ types
+//! (`SingleStateQueue<...>::Shared`, `std::atomic`, minifloat), so its field offsets
+//! aren't stable to hand-mirror. We avoid that: we only touch the fields we need and
+//! anchor them to *stable* positions —
+//!   - **head** (fixed): `mServer` @ 0, `mFutex` @ 8;
+//!   - **tail** (anchored to the END of the block): `mBufferSizeInFrames`,
+//!     `mStartThresholdInFrames`, `mFlags`, `mState`, then the 32-byte `u` union —
+//!     which is always the last member.
+//! The control-block size is computed by the caller at runtime
+//! (`getCblk` region size − `frameCount·frameSize`, since `buffers = cblk + 1`),
+//! sidestepping the queue layout. Pinned to API 33–35 (the tail field order).
+
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+
+// ── audio_track_cblk_t::mFlags bits (AudioTrackShared.h) ─────────────────────
+pub const CBLK_UNDERRUN: i32 = 0x01; // server: output underrun
+pub const CBLK_INVALID: i32 = 0x04; // server invalidated the track → re-create
+pub const CBLK_DISABLED: i32 = 0x08; // server disabled the track after underrun → re-start
+pub const CBLK_OVERRUN: i32 = 0x100; // server: input overrun
+
+// `u` union = `int mAlign[8]` (AudioTrackSharedStreaming fits in it).
+const U_SIZE: usize = 32;
+// Offsets within `u.mStreaming` (AudioTrackSharedStreaming).
+const U_FRONT: usize = 0; // read by consumer (output: server / input: client)
+const U_REAR: usize = 4; // written by producer (output: client / input: server)
+// Head fields (fixed offsets).
+const OFF_SERVER: usize = 0; // mServer (u32)
+#[allow(dead_code)]
+const OFF_FUTEX: usize = 8; // mFutex (i32) — unused (non-blocking client)
+// Tail fields, measured back from the END of the control block.
+const FROM_END_BUFSIZE: usize = U_SIZE + 16; // mBufferSizeInFrames (u32)
+const FROM_END_FLAGS: usize = U_SIZE + 8; // mFlags (i32)
+#[allow(dead_code)]
+const FROM_END_STATE: usize = U_SIZE + 4; // mState (i32)
+
+/// Why `obtain_buffer` returned no buffer. Mirrors the relevant `ClientProxy`
+/// status codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObtainError {
+    /// No space (output) / no data (input) right now. Try again later.
+    WouldBlock,
+    /// Server invalidated the track (`CBLK_INVALID`) or died — re-create it.
+    DeadObject,
+    /// Server disabled the track after sustained underrun (`CBLK_DISABLED`) — re-start it.
+    NotEnoughData,
+    /// Shared-memory control block is corrupt — proxy is now shut down.
+    NoInit,
+}
+
+/// A contiguous run of frames obtained from the ring (writable for output,
+/// readable for input). `raw` points into the shared buffer.
+#[derive(Debug)]
+pub struct Buffer {
+    pub frames: usize,
+    pub raw: *mut u8,
+    /// Additional non-contiguous frames available after the wrap.
+    pub non_contig: usize,
+}
+
+/// Client-side proxy over one `audio_track_cblk_t` + its data buffer.
+/// Not multi-thread safe within a side (matches the C++ `ClientProxy`).
+pub struct ClientProxy {
+    cblk: *mut u8,
+    cblk_size: usize,
+    buffers: *mut u8,
+    frame_count: usize,
+    frame_size: usize,
+    frame_count_p2: usize, // roundup(frame_count) — the ring's power-of-2 modulus
+    is_out: bool,
+    unreleased: usize,
+    shutdown: bool,
+}
+
+// SAFETY: the raw pointers reference an mmap owned elsewhere and stable for the
+// proxy's lifetime; cross-process access to the counters is the AAudio/AudioFlinger
+// shared-ring contract. The caller serializes access (one proxy, one client thread).
+unsafe impl Send for ClientProxy {}
+
+impl ClientProxy {
+    /// `cblk` = mapped control block; `cblk_size` = its byte size
+    /// (`getCblk` region size − `frame_count·frame_size`); `buffers` = `cblk + cblk_size`.
+    pub fn new(
+        cblk: *mut u8,
+        cblk_size: usize,
+        buffers: *mut u8,
+        frame_count: usize,
+        frame_size: usize,
+        is_out: bool,
+    ) -> Self {
+        assert!(cblk_size >= U_SIZE + 16, "cblk_size too small for the tail block");
+        let p = ClientProxy {
+            cblk,
+            cblk_size,
+            buffers,
+            frame_count,
+            frame_size,
+            frame_count_p2: roundup(frame_count),
+            is_out,
+            unreleased: 0,
+            shutdown: false,
+        };
+        // ClientProxy ctor: publish the effective buffer size (clipped to [16,
+        // frameCount]) so the server honours the fill limit.
+        let bs = frame_count.clamp(16, frame_count.max(16)) as u32;
+        p.at_u32(p.cblk_size - FROM_END_BUFSIZE).store(bs, Ordering::Relaxed);
+        p
+    }
+
+    pub fn frame_count(&self) -> usize { self.frame_count }
+    pub fn frame_size(&self) -> usize { self.frame_size }
+    pub fn is_out(&self) -> bool { self.is_out }
+    pub fn is_shutdown(&self) -> bool { self.shutdown }
+
+    fn at_i32(&self, off: usize) -> &AtomicI32 {
+        unsafe { &*(self.cblk.add(off) as *const AtomicI32) }
+    }
+    fn at_u32(&self, off: usize) -> &AtomicU32 {
+        unsafe { &*(self.cblk.add(off) as *const AtomicU32) }
+    }
+    fn front(&self) -> &AtomicI32 { self.at_i32(self.cblk_size - U_SIZE + U_FRONT) }
+    fn rear(&self) -> &AtomicI32 { self.at_i32(self.cblk_size - U_SIZE + U_REAR) }
+    fn flags(&self) -> &AtomicI32 { self.at_i32(self.cblk_size - FROM_END_FLAGS) }
+    fn buffer_size(&self) -> &AtomicU32 { self.at_u32(self.cblk_size - FROM_END_BUFSIZE) }
+
+    /// `mServer` — the server's progress counter ("for entertainment only").
+    pub fn server_frames(&self) -> u32 { self.at_u32(OFF_SERVER).load(Ordering::Acquire) }
+
+    /// Current control-block flags (`CBLK_*`).
+    pub fn flags_now(&self) -> i32 { self.flags().load(Ordering::Acquire) }
+
+    /// Obtain up to `want` contiguous frames (writable for output / readable for
+    /// input) without blocking. Mirrors `ClientProxy::obtainBuffer` with a zero
+    /// timeout (no futex wait — the server's MixerThread runs every cycle).
+    pub fn obtain_buffer(&mut self, want: usize) -> Result<Buffer, ObtainError> {
+        if self.shutdown {
+            return Err(ObtainError::NoInit);
+        }
+        let flags = self.flags().load(Ordering::Relaxed);
+        if flags & CBLK_INVALID != 0 {
+            return Err(ObtainError::DeadObject);
+        }
+        if flags & CBLK_DISABLED != 0 {
+            return Err(ObtainError::NotEnoughData);
+        }
+
+        // write to rear, read from front; barrier on the producer-written side.
+        let (front, rear) = if self.is_out {
+            let f = self.front().load(Ordering::Acquire);
+            let r = self.rear().load(Ordering::Relaxed);
+            (f, r)
+        } else {
+            let r = self.rear().load(Ordering::Acquire);
+            let f = self.front().load(Ordering::Relaxed);
+            (f, r)
+        };
+
+        let mut filled = rear.wrapping_sub(front) as i64;
+        if !(0 <= filled && filled <= self.frame_count as i64) {
+            if self.is_out {
+                self.shutdown = true;
+                return Err(ObtainError::NoInit);
+            }
+            // input: sync up on overrun.
+            filled = 0;
+            self.front().store(rear, Ordering::Relaxed);
+            self.flags().fetch_or(CBLK_OVERRUN, Ordering::Relaxed);
+        }
+
+        let adjustable = self.buffer_size().load(Ordering::Acquire) as i64;
+        let avail = if self.is_out { adjustable - filled } else { filled };
+        if avail <= 0 {
+            return Err(ObtainError::WouldBlock);
+        }
+
+        // contiguous chunk up to the ring wrap
+        let mask = (self.frame_count_p2 - 1) as i32;
+        let (idx, mut part1) = if self.is_out {
+            let r = (rear & mask) as usize;
+            (r, self.frame_count_p2 - r)
+        } else {
+            let f = (front & mask) as usize;
+            (f, self.frame_count_p2 - f)
+        };
+        part1 = part1.min(avail as usize).min(want);
+        self.unreleased = part1;
+        let raw = unsafe { self.buffers.add(idx * self.frame_size) };
+        Ok(Buffer { frames: part1, raw, non_contig: avail as usize - part1 })
+    }
+
+    /// Commit `frames` of the most recently obtained buffer (advance our cursor +
+    /// release barrier). Mirrors `ClientProxy::releaseBuffer`.
+    pub fn release_buffer(&mut self, frames: usize) {
+        if frames == 0 || self.shutdown {
+            return;
+        }
+        debug_assert!(
+            frames <= self.unreleased && self.unreleased <= self.frame_count,
+            "release out of range: {frames} <= {} <= {}",
+            self.unreleased,
+            self.frame_count
+        );
+        self.unreleased -= frames;
+        if self.is_out {
+            let rear = self.rear().load(Ordering::Relaxed);
+            self.rear().store(rear.wrapping_add(frames as i32), Ordering::Release);
+        } else {
+            let front = self.front().load(Ordering::Relaxed);
+            self.front().store(front.wrapping_add(frames as i32), Ordering::Release);
+        }
+    }
+
+    /// Output convenience: write interleaved PCM `data` (whole frames) into the
+    /// ring, returning frames accepted (non-blocking — writes what fits now).
+    pub fn write(&mut self, data: &[u8]) -> usize {
+        debug_assert!(self.is_out);
+        let total = data.len() / self.frame_size;
+        let mut done = 0;
+        while done < total {
+            let b = match self.obtain_buffer(total - done) {
+                Ok(b) if b.frames > 0 => b,
+                _ => break,
+            };
+            let n = b.frames;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    data.as_ptr().add(done * self.frame_size),
+                    b.raw,
+                    n * self.frame_size,
+                );
+            }
+            self.release_buffer(n);
+            done += n;
+        }
+        done
+    }
+
+    /// Input convenience: read up to `max_frames` interleaved PCM frames out of the
+    /// ring into `out` (which must hold `max_frames·frame_size` bytes); returns
+    /// frames read.
+    pub fn read(&mut self, out: &mut [u8], max_frames: usize) -> usize {
+        debug_assert!(!self.is_out);
+        let cap = (out.len() / self.frame_size).min(max_frames);
+        let mut done = 0;
+        while done < cap {
+            let b = match self.obtain_buffer(cap - done) {
+                Ok(b) if b.frames > 0 => b,
+                _ => break,
+            };
+            let n = b.frames;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    b.raw as *const u8,
+                    out.as_mut_ptr().add(done * self.frame_size),
+                    n * self.frame_size,
+                );
+            }
+            self.release_buffer(n);
+            done += n;
+        }
+        done
+    }
+}
+
+/// Smallest power of two ≥ `n` (AOSP `audio_utils` `roundup`). `n` is a frame count
+/// in `[1, 2^31]`.
+fn roundup(n: usize) -> usize {
+    if n <= 1 { 1 } else { n.next_power_of_two() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A synthetic control block + buffer, laid out exactly as the proxy expects:
+    // [ cblk (cblk_size bytes) ][ buffer (frame_count * frame_size bytes) ].
+    struct Fake {
+        mem: Vec<u8>,
+        cblk_size: usize,
+        frame_count: usize,
+        frame_size: usize,
+    }
+    impl Fake {
+        fn new(cblk_size: usize, frame_count: usize, frame_size: usize) -> Self {
+            Fake { mem: vec![0u8; cblk_size + frame_count * frame_size], cblk_size, frame_count, frame_size }
+        }
+        fn proxy(&mut self, is_out: bool) -> ClientProxy {
+            let base = self.mem.as_mut_ptr();
+            let buffers = unsafe { base.add(self.cblk_size) };
+            ClientProxy::new(base, self.cblk_size, buffers, self.frame_count, self.frame_size, is_out)
+        }
+        // server side helpers (write counters directly into the fake cblk)
+        fn set_front(&mut self, v: i32) {
+            let off = self.cblk_size - U_SIZE + U_FRONT;
+            self.mem[off..off + 4].copy_from_slice(&v.to_ne_bytes());
+        }
+        fn rear(&self) -> i32 {
+            let off = self.cblk_size - U_SIZE + U_REAR;
+            i32::from_ne_bytes(self.mem[off..off + 4].try_into().unwrap())
+        }
+        fn set_flags(&mut self, v: i32) {
+            let off = self.cblk_size - FROM_END_FLAGS;
+            self.mem[off..off + 4].copy_from_slice(&v.to_ne_bytes());
+        }
+    }
+
+    #[test]
+    fn output_fill_then_full() {
+        let mut f = Fake::new(256, 192, 8); // F32 stereo, p2 = 256
+        let mut p = f.proxy(true);
+        // empty ring → can obtain up to bufferSize (=frameCount=192) contiguous-to-wrap.
+        let b = p.obtain_buffer(1000).unwrap();
+        assert_eq!(b.frames, 192); // min(p2-0=256, avail=192, want=1000)
+        p.release_buffer(192);
+        assert_eq!(f.rear(), 192);
+        // now full → WouldBlock
+        let mut p = f.proxy(true);
+        assert_eq!(p.obtain_buffer(64).unwrap_err(), ObtainError::WouldBlock);
+    }
+
+    #[test]
+    fn output_wraps_after_server_consumes() {
+        let mut f = Fake::new(256, 192, 8);
+        { let mut p = f.proxy(true); let b = p.obtain_buffer(1000).unwrap(); p.release_buffer(b.frames); } // rear=192
+        f.set_front(100); // server consumed 100
+        let mut p = f.proxy(true);
+        // filled=92, avail=100; rear&255=192 → contiguous to wrap = 64
+        let b = p.obtain_buffer(1000).unwrap();
+        assert_eq!(b.frames, 64);
+        assert_eq!(b.non_contig, 36); // 100 avail - 64 contiguous
+        p.release_buffer(64); // rear=256
+        // next obtain wraps to index 0
+        let b2 = p.obtain_buffer(1000).unwrap();
+        assert_eq!(b2.frames, 36); // avail now 256-156=100, but contiguous from 0 limited by avail=36
+    }
+
+    #[test]
+    fn write_copies_into_buffer_and_advances() {
+        let mut f = Fake::new(256, 8, 4); // 8 frames, 4 bytes/frame, p2=8
+        let payload: Vec<u8> = (0..(8 * 4) as u8).collect();
+        let mut p = f.proxy(true);
+        assert_eq!(p.write(&payload), 8);
+        assert_eq!(f.rear(), 8);
+        assert_eq!(&f.mem[256..256 + 32], &payload[..]); // landed in the buffer region
+    }
+
+    #[test]
+    fn flags_map_to_errors() {
+        let mut f = Fake::new(256, 192, 8);
+        f.set_flags(CBLK_INVALID);
+        assert_eq!(f.proxy(true).obtain_buffer(1).unwrap_err(), ObtainError::DeadObject);
+        f.set_flags(CBLK_DISABLED);
+        assert_eq!(f.proxy(true).obtain_buffer(1).unwrap_err(), ObtainError::NotEnoughData);
+    }
+
+    #[test]
+    fn corrupt_filled_shuts_down_output() {
+        let mut f = Fake::new(256, 192, 8);
+        f.set_front(-1000); // rear(0) - front(-1000) = 1000 > frameCount → corrupt
+        let mut p = f.proxy(true);
+        assert_eq!(p.obtain_buffer(1).unwrap_err(), ObtainError::NoInit);
+        assert!(p.is_shutdown());
+    }
+
+    #[test]
+    fn input_reads_available() {
+        let mut f = Fake::new(256, 64, 2); // capture, 2 bytes/frame
+        // server (producer for input) wrote 10 frames → rear=10
+        let off = f.cblk_size - U_SIZE + U_REAR;
+        f.mem[off..off + 4].copy_from_slice(&10i32.to_ne_bytes());
+        let mut p = f.proxy(false);
+        let mut out = vec![0u8; 64 * 2];
+        assert_eq!(p.read(&mut out, 1000), 10);
+    }
+
+    #[test]
+    fn roundup_is_pow2() {
+        assert_eq!(roundup(1), 1);
+        assert_eq!(roundup(192), 256);
+        assert_eq!(roundup(256), 256);
+        assert_eq!(roundup(48000), 65536);
+    }
+}

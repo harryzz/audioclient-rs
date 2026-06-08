@@ -16,10 +16,14 @@
 //! - **Privileged context** — AudioFlinger permission checks require a system uid /
 //!   sepolicy domain the caller must already have.
 //!
-//! ## Status: SCAFFOLD
-//! The public API + binder/codegen wiring are in place; the AudioFlinger client and the
-//! `audio_track_cblk_t` proxy are not yet implemented (see the `TODO` markers). On Android
-//! the calls currently warn + no-op.
+//! ## Status
+//! The `audio_track_cblk_t` ring proxy (the data plane) is implemented and unit-tested
+//! ([`cblk`]). The control plane that creates it — `IAudioFlingerService.createTrack` →
+//! `getCblk` → mmap — is the remaining `TODO`; until it lands, the public `open_*`/`write`/
+//! `read` calls warn + no-op on Android.
+
+/// The `audio_track_cblk_t` shared-ring client proxy (AudioFlinger data plane).
+pub mod cblk;
 
 /// Output stream intent. The consumer maps its own notion of stream class
 /// (media / voice-call / notification / alarm / game) to the Android audio
