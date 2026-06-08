@@ -24,13 +24,13 @@ log = "0.4"
 # Android-only: the binder runtime. Off-android the crate is no-op stubs (so
 # dependents compile cross-platform). rsbinder pinned to a known-good git rev.
 [target.'cfg(target_os = "android")'.dependencies]
-rsbinder    = { git = "https://github.com/hiking90/rsbinder", rev = "5e999e04a", features = ["android_11_plus"] }
+rsbinder    = { git = "https://github.com/hiking90/rsbinder", rev = "4a98ddfda627b56f1a73d8997d8a141f34cb4a90", features = ["android_11_plus"] }
 async-trait = "0.1"
 tokio       = { version = "1", features = ["rt"] }
 libc        = "0.2"
 
 [build-dependencies]
-rsbinder-aidl = { git = "https://github.com/hiking90/rsbinder", rev = "5e999e04a" }
+rsbinder-aidl = { git = "https://github.com/hiking90/rsbinder", rev = "4a98ddfda627b56f1a73d8997d8a141f34cb4a90" }
 
 # For the on-device example (`examples/af_probe.rs`) — routes crate logs to logcat.
 [target.'cfg(target_os = "android")'.dev-dependencies]
