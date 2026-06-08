@@ -1,12 +1,12 @@
 // audioclient-rs build.rs — codegen the `IAudioFlingerService` AIDL closure
-// (IAudioTrack / IAudioRecord / CreateTrack*/CreateRecord* / SharedFileRegion).
-// Mirrors wart-hal-sensors/build.rs. Runs only when cross-compiling for Android;
-// off-android the crate is no-op stubs and needs no bindings.
+// (IAudioTrack / IAudioRecord / CreateTrack*/CreateRecord* / SharedFileRegion) with
+// rsbinder-aidl. Runs only when cross-compiling for Android; off-android the crate is
+// no-op stubs and needs no bindings.
 //
-// AIDL source: by default the device-matched AOSP submodule vendored under the
-// wart-host crate (one copy, referenced by relative path). For a self-contained /
-// publishable build, run ./vendor-aidl.sh to copy the minimal set into ./aidl/ —
-// this build.rs prefers a local ./aidl/ dir if present.
+// AIDL source: the vendored closure committed under ./aidl/ (regenerate with
+// ./vendor-aidl.sh <aosp-source>). The AOSP version MUST match the target device's
+// audioserver — the private audio_track_cblk_t struct and the AIDL transaction layout
+// are version-specific.
 
 fn main() {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -17,17 +17,13 @@ fn main() {
     use std::path::PathBuf;
     let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR not set");
 
-    // The binder runtime (frameworks-layer libbinder_ndk) for the final link.
+    // The binder runtime (libbinder_ndk) for the final link.
     println!("cargo:rustc-link-lib=binder_ndk");
 
-    // Prefer a self-contained local ./aidl/ (populated by vendor-aidl.sh); else
-    // read the device-matched AOSP submodule vendored in the wart-host crate.
-    let local = PathBuf::from("aidl");
-    let vendor = if local.join("aosp-frameworks-av").is_dir() {
-        local
-    } else {
-        PathBuf::from("../../runtime/wart-host/vendor")
-    };
+    let vendor = PathBuf::from("aidl");
+    if !vendor.join("aosp-frameworks-av").is_dir() {
+        panic!("missing ./aidl — run ./vendor-aidl.sh <aosp-source> to vendor the AIDL closure");
+    }
     println!("cargo:rerun-if-changed={}", vendor.display());
 
     let av = vendor.join("aosp-frameworks-av");
@@ -41,15 +37,14 @@ fn main() {
     // (`nestedRules: AudioHalCapRule[]` → Box recursion → no DeserializeArray; the
     // known rsbinder recursive-parcelable limitation). It's an audio-HAL config-engine
     // type pulled into the type closure, NOT on the createTrack/data path. Replace it
-    // in place with a non-recursive stub (idempotent, self-healing across submodule
-    // update) — same pattern as wart-host/wart-hal-sensors patch IDirectReportChannel.
+    // in place with a non-recursive stub (idempotent — writes identical content on reruns).
     let cap_rule =
         audio_common_aidl.join("android/media/audio/common/AudioHalCapRule.aidl");
     if cap_rule.exists() {
         std::fs::write(
             &cap_rule,
             b"\
-// Auto-patched by audioclient-rs/build.rs - the real AudioHalCapRule is recursive
+// Auto-patched by build.rs - the real AudioHalCapRule is recursive
 // (nestedRules: AudioHalCapRule[]), which rsbinder-aidl can't derive. It's an
 // audio-HAL config type not used on the createTrack path; stubbed non-recursive so
 // the type closure compiles.

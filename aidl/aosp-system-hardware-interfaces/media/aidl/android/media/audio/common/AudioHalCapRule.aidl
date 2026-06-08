@@ -1,4 +1,4 @@
-// Auto-patched by audioclient-rs/build.rs - the real AudioHalCapRule is recursive
+// Auto-patched by build.rs - the real AudioHalCapRule is recursive
 // (nestedRules: AudioHalCapRule[]), which rsbinder-aidl can't derive. It's an
 // audio-HAL config type not used on the createTrack path; stubbed non-recursive so
 // the type closure compiles.

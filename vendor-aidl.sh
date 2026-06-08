@@ -1,59 +1,59 @@
 #!/usr/bin/env bash
-# Vendor the minimal AIDL set audioclient-rs needs into ./aidl/, for a
-# SELF-CONTAINED / publishable build. Without this, build.rs reads the AOSP AIDLs
-# from the wart-host submodule (../../runtime/wart-host/vendor); after running this,
-# build.rs prefers the local ./aidl/ copy and the crate no longer depends on the
-# wart tree layout.
+# Regenerate the vendored AIDL closure under ./aidl/ from an AOSP checkout.
+# ./aidl/ is committed (so the crate builds self-contained); run this only to
+# refresh it against a different AOSP version.
 #
 # ‼️ The AOSP version MUST match the TARGET DEVICE's audioserver — the private
-# `audio_track_cblk_t` struct and the AAudio AIDL transaction layout are
-# version-specific. The default source is the wart project's pinned AOSP submodules
-# (already device-matched). To vendor a different/newer AOSP: either re-pin those
-# submodules first, or pass a source root as $1 (see below).
+# `audio_track_cblk_t` struct and the AIDL transaction layout are version-specific.
 #
 # Usage:
-#   ./vendor-aidl.sh                 # copy from the wart-host submodule (default)
-#   ./vendor-aidl.sh /path/to/src    # copy from a custom source root that contains
-#                                    #   aosp-frameworks-av/ and
-#                                    #   aosp-system-hardware-interfaces/ (+ aidl-stubs/)
+#   ./vendor-aidl.sh <aosp-root>
+# where <aosp-root> contains a (partial) AOSP tree with:
+#   frameworks/av/media/libaudioclient/aidl
+#   frameworks/av/media/libshmem/aidl
+#   frameworks/av/aidl
+#   frameworks/av/include/private/media/AudioTrackShared.h
+#   system/hardware/interfaces/media/aidl
 #
-# For a RAW AOSP checkout (frameworks/av, system/hardware/interfaces) the dir names
-# differ; arrange them under a root matching the layout below, or adjust SRC paths.
+# Note: ./aidl/aidl-stubs/ holds minimal hand-written stand-ins for framework types
+# that aren't shipped in the AOSP AIDL trees (AttributionSourceState, ParcelFileDescriptor,
+# PersistableBundle). It is crate-owned and is NOT refreshed by this script.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-SRC="${1:-$HERE/../../runtime/wart-host/vendor}"
+SRC="${1:-}"
 DST="$HERE/aidl"
 
-# (src-relative path, dst-relative path) — must match the subpaths build.rs reads.
+[ -n "$SRC" ] || { echo "usage: $0 <aosp-root>  (see header for the expected layout)"; exit 2; }
+[ -d "$SRC/frameworks/av" ] || { echo "✗ no frameworks/av under $SRC"; exit 1; }
+
+# (AOSP src-relative path | crate dst-relative path)
 PAIRS=(
-  "aosp-frameworks-av/media/libaudioclient/aidl|aosp-frameworks-av/media/libaudioclient/aidl"
-  "aosp-frameworks-av/media/libshmem/aidl|aosp-frameworks-av/media/libshmem/aidl"
-  "aosp-frameworks-av/aidl|aosp-frameworks-av/aidl"
-  "aosp-system-hardware-interfaces/media/aidl|aosp-system-hardware-interfaces/media/aidl"
-  "aidl-stubs|aidl-stubs"
+  "frameworks/av/media/libaudioclient/aidl|aosp-frameworks-av/media/libaudioclient/aidl"
+  "frameworks/av/media/libshmem/aidl|aosp-frameworks-av/media/libshmem/aidl"
+  "frameworks/av/aidl|aosp-frameworks-av/aidl"
+  "system/hardware/interfaces/media/aidl|aosp-system-hardware-interfaces/media/aidl"
 )
 
-echo "▸ vendoring AIDLs  src=$SRC  ->  $DST"
-[ -d "$SRC/aosp-frameworks-av" ] || { echo "✗ no aosp-frameworks-av under $SRC (init the submodules, or pass a source root)"; exit 1; }
-
-rm -rf "$DST"
+echo "▸ refreshing AIDLs from $SRC -> $DST  (aidl-stubs/ left untouched)"
 for pair in "${PAIRS[@]}"; do
   s="$SRC/${pair%%|*}"
   d="$DST/${pair##*|}"
   [ -d "$s" ] || { echo "✗ missing source dir: $s"; exit 1; }
+  rm -rf "$d"
   mkdir -p "$(dirname "$d")"
   cp -a "$s" "$d"
   echo "  copied  ${pair%%|*}"
 done
 
-# Reference copy of the private CBLK header we PORT to Rust (not used by codegen,
+# Reference copy of the private CBLK header to port to Rust (not used by codegen,
 # but the source of truth for the audio_track_cblk_t struct layout).
-CBLK="aosp-frameworks-av/include/private/media/AudioTrackShared.h"
-if [ -f "$SRC/$CBLK" ]; then
-  mkdir -p "$DST/$(dirname "$CBLK")"
-  cp -a "$SRC/$CBLK" "$DST/$CBLK"
-  echo "  copied  $CBLK (reference for the CBLK port)"
+CBLK_SRC="frameworks/av/include/private/media/AudioTrackShared.h"
+CBLK_DST="aosp-frameworks-av/include/private/media/AudioTrackShared.h"
+if [ -f "$SRC/$CBLK_SRC" ]; then
+  mkdir -p "$DST/$(dirname "$CBLK_DST")"
+  cp -a "$SRC/$CBLK_SRC" "$DST/$CBLK_DST"
+  echo "  copied  $CBLK_SRC (reference for the CBLK port)"
 fi
 
-echo "✓ vendored. build.rs will now prefer ./aidl/ . Commit ./aidl/ for a self-contained crate."
+echo "✓ refreshed ./aidl/ . Rebuild + commit ./aidl/ ."

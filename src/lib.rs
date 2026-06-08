@@ -5,10 +5,8 @@
 //! (`IAudioFlingerService.createTrack`/`createRecord` → `IAudioTrack`/`IAudioRecord`)
 //! and drives the shared `audio_track_cblk_t` ring buffer in pure Rust. This is the
 //! same wire path native `android::AudioTrack`/`AudioRecord` use — one level below the
-//! Java `android.media.AudioTrack` (which needs ART) and beside AAudio's `AAudioStream`
-//! (which goes through the AAudioService control plane that is unreliable under `--no-art`).
-//!
-//! Plan of record + rationale: wart `tasks/98-wart-audio-audioflinger-backend.md`.
+//! Java `android.media.AudioTrack` (which needs the Java runtime) and beside AAudio's
+//! `AAudioStream` (which adds an AAudioService control-plane hop).
 //!
 //! ## Reuse constraints (this is a platform-ABI crate, not a stable-API one)
 //! - **Android-native only** — links rsbinder; off-android every call is a no-op.
@@ -20,8 +18,8 @@
 //!
 //! ## Status: SCAFFOLD
 //! The public API + binder/codegen wiring are in place; the AudioFlinger client and the
-//! `audio_track_cblk_t` proxy are not yet implemented (see the `TODO(task 98)` markers and
-//! the migration sequence in the task doc). On Android the calls currently warn + no-op.
+//! `audio_track_cblk_t` proxy are not yet implemented (see the `TODO` markers). On Android
+//! the calls currently warn + no-op.
 
 /// Output stream intent. The consumer maps its own notion of stream class
 /// (media / voice-call / notification / alarm / game) to the Android audio
@@ -85,23 +83,23 @@ mod imp {
         include!(concat!(env!("OUT_DIR"), "/audioflinger_bindings.rs"));
     }
 
-    // TODO(task 98): the AudioFlinger client + audio_track_cblk_t ClientProxy.
+    // TODO: the AudioFlinger client + audio_track_cblk_t ClientProxy.
     //   1. control plane (rsbinder): get_interface::<IAudioFlingerService>("media.audio_flinger")
     //      → createTrack(CreateTrackRequest{attributes,…}) → CreateTrackResponse{ IAudioTrack, frameCount, … }
     //      → IAudioTrack.getCblk() (SharedFileRegion) → mmap.
     //   2. data plane: port `audio_track_cblk_t` + `AudioTrackClientProxy` obtain/releaseBuffer
-    //      from vendor/aosp-frameworks-av/{include/private/media/AudioTrackShared.h,
+    //      from AOSP frameworks/av/{include/private/media/AudioTrackShared.h,
     //      media/libaudioclient/AudioTrackShared.cpp} — non-blocking writer, skip the futex.
     //   3. IAudioTrack.start()/stop()/getTimestamp(); IAudioRecord mirror for capture.
     // Until then: warn + no-op so the crate compiles and dependents wire against the API.
 
     pub fn open_output(cfg: OutputConfig) -> Handle {
-        log::warn!("audioclient::open_output {cfg:?} — TODO(task 98): AudioFlinger client not yet implemented");
+        log::warn!("audioclient::open_output {cfg:?} — TODO: AudioFlinger client not yet implemented");
         0
     }
     pub fn write(_track: Handle, _pcm: &[f32]) -> usize { 0 }
     pub fn open_input(cfg: InputConfig) -> Handle {
-        log::warn!("audioclient::open_input {cfg:?} — TODO(task 98): AudioFlinger client not yet implemented");
+        log::warn!("audioclient::open_input {cfg:?} — TODO: AudioFlinger client not yet implemented");
         0
     }
     pub fn read(_capture: Handle, _max_frames: u32) -> Vec<f32> { Vec::new() }

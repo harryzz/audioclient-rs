@@ -5,12 +5,11 @@ Rust client for Android's **native AudioFlinger** (`libaudioclient`) — `AudioT
 
 It calls `IAudioFlingerService.createTrack`/`createRecord` → `IAudioTrack`/`IAudioRecord`
 and drives the shared `audio_track_cblk_t` ring directly — the same wire path native
-`android::AudioTrack` uses, one level below Java `android.media.AudioTrack` (needs ART) and
-beside AAudio's `AAudioStream` (whose service control plane is unreliable under `--no-art`).
+`android::AudioTrack` uses, one level below Java `android.media.AudioTrack` (which needs the
+Java runtime) and beside AAudio's `AAudioStream` (which adds an AAudioService control-plane hop).
 
 > **Status: SCAFFOLD.** Public API + binder/codegen wiring are in place; the AudioFlinger
-> client and the `audio_track_cblk_t` proxy are `TODO(task 98)`. On Android the calls warn +
-> no-op for now. Design/plan: `tasks/98-wart-audio-audioflinger-backend.md` in the wart repo.
+> client and the `audio_track_cblk_t` proxy are `TODO`. On Android the calls warn + no-op for now.
 
 ## Reuse constraints (platform-ABI crate, not a stable-API one)
 - **Android-native only** (links rsbinder); off-android every call is a no-op.
@@ -19,11 +18,9 @@ beside AAudio's `AAudioStream` (whose service control plane is unreliable under 
 - **Privileged context** — AudioFlinger permission checks need a system uid / sepolicy domain.
 
 ## AIDL vendoring
-The codegen (`build.rs`) needs the libaudioclient AIDL closure. Two modes:
-
-- **Wart-internal (default):** reads the device-matched AOSP **git submodule** vendored at
-  `../../runtime/wart-host/vendor` — zero duplication. Nothing to do.
-- **Self-contained / publishable:** run `./vendor-aidl.sh` to copy the minimal AIDL set into
-  `./aidl/` (build.rs then prefers it). The AOSP version **must match the target device's
-  audioserver**; the script copies from the pinned submodule by default (or pass a source root).
-  Commit `./aidl/` to ship the crate standalone.
+`build.rs` codegens the `IAudioFlingerService` closure from the AIDLs committed under `./aidl/`,
+so the crate builds self-contained out of the box. To refresh that closure against a different
+AOSP version, run `./vendor-aidl.sh <aosp-root>` (the AOSP version **must match the target
+device's audioserver**) and commit the updated `./aidl/`. The minimal stand-in stubs under
+`./aidl/aidl-stubs/` (for framework types not shipped in the AOSP AIDL trees) are crate-owned
+and not refreshed by the script.
