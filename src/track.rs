@@ -17,6 +17,7 @@ use crate::{Handle, InputConfig, OutputConfig};
 
 use crate::aidl::android::media::{
     AudioClient::AudioClient,
+    AudioTimestampInternal::AudioTimestampInternal,
     CreateRecordRequest::CreateRecordRequest,
     CreateTrackRequest::CreateTrackRequest,
     IAudioFlingerService::IAudioFlingerService,
@@ -456,6 +457,25 @@ pub fn stop(track: Handle) -> bool {
     .unwrap_or(false)
 }
 
+/// Output only: pause playback without discarding the ring (resume with `start`,
+/// position preserved). No-op for capture.
+pub fn pause(track: Handle) -> bool {
+    with_endpoint(track, |e| match e {
+        Endpoint::Out(b) => b.r#pause().is_ok(),
+        Endpoint::In(_) => false,
+    })
+    .unwrap_or(false)
+}
+
+/// Output only: discard the buffered data in the ring (seek/restart). No-op for capture.
+pub fn flush(track: Handle) -> bool {
+    with_endpoint(track, |e| match e {
+        Endpoint::Out(b) => b.r#flush().is_ok(),
+        Endpoint::In(_) => false,
+    })
+    .unwrap_or(false)
+}
+
 pub fn close(track: Handle) {
     // Drop removes the registry entry (munmap); IAudioTrack binder releases on drop.
     let removed = registry().lock().ok().and_then(|mut g| g.1.remove(&track));
@@ -473,9 +493,31 @@ pub fn set_output_device(_track: Handle, _port_id: i32) -> bool {
     false
 }
 
-pub fn get_timestamp(_track: Handle) -> Option<(i64, i64)> {
-    // TODO: IAudioTrack.getTimestamp(AudioTimestampInternal).
-    None
+/// CLOCK_MONOTONIC now, in ns (the timebase AudioFlinger timestamps use).
+fn monotonic_ns() -> i64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: writing a valid timespec; CLOCK_MONOTONIC always succeeds.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64
+}
+
+/// `(framePosition, nanoTime)` for the clock model (A/V sync / latency).
+///
+/// `IAudioTrack.getTimestamp` only answers for offloaded/direct tracks; normal mixed
+/// tracks return `INVALID_OPERATION`, and their position lives in the shared control
+/// block (`mServer` = frames the server has consumed/produced). We try the binder
+/// timestamp first (offload), then fall back to the cblk position paired with the
+/// monotonic clock — the same source the framework reads for normal tracks.
+pub fn get_timestamp(track: Handle) -> Option<(i64, i64)> {
+    let g = registry().lock().ok()?;
+    let t = g.1.get(&track)?;
+    if let Endpoint::Out(b) = &t._binder {
+        let mut ts = AudioTimestampInternal::default();
+        if let Ok(0) = b.r#getTimestamp(&mut ts) {
+            return Some((ts.r#position, ts.r#sec * 1_000_000_000 + ts.r#nsec as i64));
+        }
+    }
+    Some((t.proxy.server_frames() as i64, monotonic_ns()))
 }
 
 /// Diagnostic: send several `CreateTrackRequest` variants and log which one stops

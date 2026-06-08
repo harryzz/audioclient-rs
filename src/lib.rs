@@ -70,6 +70,11 @@ pub fn read(capture: Handle, max_frames: u32) -> Vec<f32> { imp::read(capture, m
 pub fn start(track: Handle) -> bool { imp::start(track) }
 /// Stop the stream.
 pub fn stop(track: Handle) -> bool { imp::stop(track) }
+/// Output only: pause playback without discarding the ring (resume with [`start`],
+/// position preserved). `false` for capture.
+pub fn pause(track: Handle) -> bool { imp::pause(track) }
+/// Output only: discard buffered data in the ring (seek/restart). `false` for capture.
+pub fn flush(track: Handle) -> bool { imp::flush(track) }
 /// Close + release the stream.
 pub fn close(track: Handle) { imp::close(track) }
 /// Per-track gain `0.0..=1.0` (`AudioTrack::setVolume`-equivalent) — bypasses the
@@ -112,6 +117,8 @@ mod imp {
     pub fn read(_capture: Handle, _max_frames: u32) -> Vec<f32> { Vec::new() }
     pub fn start(_track: Handle) -> bool { false }
     pub fn stop(_track: Handle) -> bool { false }
+    pub fn pause(_track: Handle) -> bool { false }
+    pub fn flush(_track: Handle) -> bool { false }
     pub fn close(_track: Handle) {}
     pub fn set_volume(_track: Handle, _level: f32) {}
     pub fn set_output_device(_track: Handle, _port_id: i32) -> bool { false }
