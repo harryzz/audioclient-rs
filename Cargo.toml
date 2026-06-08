@@ -27,6 +27,7 @@ log = "0.4"
 rsbinder    = { git = "https://github.com/hiking90/rsbinder", rev = "5e999e04a", features = ["android_11_plus"] }
 async-trait = "0.1"
 tokio       = { version = "1", features = ["rt"] }
+libc        = "0.2"
 
 [build-dependencies]
 rsbinder-aidl = { git = "https://github.com/hiking90/rsbinder", rev = "5e999e04a" }

@@ -17,10 +17,14 @@
 //!   sepolicy domain the caller must already have.
 //!
 //! ## Status
-//! The `audio_track_cblk_t` ring proxy (the data plane) is implemented and unit-tested
-//! ([`cblk`]). The control plane that creates it — `IAudioFlingerService.createTrack` →
-//! `getCblk` → mmap — is the remaining `TODO`; until it lands, the public `open_*`/`write`/
-//! `read` calls warn + no-op on Android.
+//! Both planes are implemented and compile for aarch64-android:
+//! - data plane — the `audio_track_cblk_t` ring proxy ([`cblk`]), unit-tested on desktop;
+//! - control plane — `open_output` does `IAudioFlingerService.createTrack` → `getCblk` →
+//!   mmap → [`cblk::ClientProxy`] → `start`/`stop`/`write`.
+//!
+//! Not yet verified on a device (createTrack needs a live audioserver + a privileged
+//! context). Output (`AudioTrack`) is wired; input (`createRecord`/`AudioRecord`),
+//! `set_volume`, and `get_timestamp` are the symmetric follow-ups.
 
 /// The `audio_track_cblk_t` shared-ring client proxy (AudioFlinger data plane).
 pub mod cblk;
@@ -76,43 +80,21 @@ pub fn set_output_device(track: Handle, port_id: i32) -> bool { imp::set_output_
 pub fn get_timestamp(track: Handle) -> Option<(i64, i64)> { imp::get_timestamp(track) }
 
 // ── Android backend ──────────────────────────────────────────────────────────
+/// Generated AIDL bindings for the `IAudioFlingerService` closure
+/// (`IAudioTrack`/`IAudioRecord`/`CreateTrack*`/`SharedFileRegion`).
+#[cfg(target_os = "android")]
+#[allow(warnings, clippy::all, dead_code)]
+mod aidl {
+    include!(concat!(env!("OUT_DIR"), "/audioflinger_bindings.rs"));
+}
+
+/// Control plane: `IAudioFlingerService.createTrack` → `getCblk` → mmap → [`cblk::ClientProxy`].
+#[cfg(target_os = "android")]
+mod track;
+
 #[cfg(target_os = "android")]
 mod imp {
-    use super::*;
-
-    /// Generated AIDL bindings for the `IAudioFlingerService` closure
-    /// (`IAudioTrack`/`IAudioRecord`/`CreateTrack*`/`SharedFileRegion`).
-    #[allow(warnings, clippy::all, dead_code)]
-    pub(crate) mod aidl {
-        include!(concat!(env!("OUT_DIR"), "/audioflinger_bindings.rs"));
-    }
-
-    // TODO: the AudioFlinger client + audio_track_cblk_t ClientProxy.
-    //   1. control plane (rsbinder): get_interface::<IAudioFlingerService>("media.audio_flinger")
-    //      → createTrack(CreateTrackRequest{attributes,…}) → CreateTrackResponse{ IAudioTrack, frameCount, … }
-    //      → IAudioTrack.getCblk() (SharedFileRegion) → mmap.
-    //   2. data plane: port `audio_track_cblk_t` + `AudioTrackClientProxy` obtain/releaseBuffer
-    //      from AOSP frameworks/av/{include/private/media/AudioTrackShared.h,
-    //      media/libaudioclient/AudioTrackShared.cpp} — non-blocking writer, skip the futex.
-    //   3. IAudioTrack.start()/stop()/getTimestamp(); IAudioRecord mirror for capture.
-    // Until then: warn + no-op so the crate compiles and dependents wire against the API.
-
-    pub fn open_output(cfg: OutputConfig) -> Handle {
-        log::warn!("audioclient::open_output {cfg:?} — TODO: AudioFlinger client not yet implemented");
-        0
-    }
-    pub fn write(_track: Handle, _pcm: &[f32]) -> usize { 0 }
-    pub fn open_input(cfg: InputConfig) -> Handle {
-        log::warn!("audioclient::open_input {cfg:?} — TODO: AudioFlinger client not yet implemented");
-        0
-    }
-    pub fn read(_capture: Handle, _max_frames: u32) -> Vec<f32> { Vec::new() }
-    pub fn start(_track: Handle) -> bool { false }
-    pub fn stop(_track: Handle) -> bool { false }
-    pub fn close(_track: Handle) {}
-    pub fn set_volume(_track: Handle, _level: f32) {}
-    pub fn set_output_device(_track: Handle, _port_id: i32) -> bool { false }
-    pub fn get_timestamp(_track: Handle) -> Option<(i64, i64)> { None }
+    pub use super::track::*;
 }
 
 // ── Off-Android: no-op stubs so dependents compile cross-platform ────────────

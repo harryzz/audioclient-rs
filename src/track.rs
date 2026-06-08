@@ -1,0 +1,297 @@
+//! Control plane: `IAudioFlingerService.createTrack` → `IAudioTrack.getCblk()` →
+//! mmap the shared control block + buffer → drive it with [`crate::cblk::ClientProxy`].
+//! Mirrors the field values native `AudioTrack::createTrack_l` sends
+//! (frameworks/av/media/libaudioclient/AudioTrack.cpp).
+//!
+//! Status: compiles; NOT yet verified on a device (createTrack needs a live
+//! audioserver + a privileged context). Output path implemented; input
+//! (`createRecord` / `IAudioRecord`) is the symmetric follow-up.
+
+use std::collections::HashMap;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::{Mutex, OnceLock};
+
+use crate::cblk::ClientProxy;
+use crate::{Handle, InputConfig, OutputConfig};
+
+use crate::aidl::android::media::{
+    AudioClient::AudioClient,
+    CreateTrackRequest::CreateTrackRequest,
+    IAudioFlingerService::IAudioFlingerService,
+    IAudioTrack::IAudioTrack,
+    IAudioTrackCallback::{BnAudioTrackCallback, IAudioTrackCallbackAsyncService},
+};
+use crate::aidl::android::media::audio::common::{
+    AudioAttributes::AudioAttributes,
+    AudioChannelLayout::AudioChannelLayout as ChannelLayout,
+    AudioConfig::AudioConfig,
+    AudioConfigBase::AudioConfigBase,
+    AudioContentType::AudioContentType,
+    AudioFormatDescription::AudioFormatDescription,
+    AudioFormatType::AudioFormatType,
+    AudioSource::AudioSource,
+    AudioUsage::AudioUsage,
+    PcmType::PcmType,
+};
+
+const AUDIO_SESSION_ALLOCATE: i32 = -1; // server allocates a new session
+
+// ── Track registry ───────────────────────────────────────────────────────────
+
+struct Track {
+    _binder: rsbinder::Strong<dyn IAudioTrack>,
+    _fd: OwnedFd,            // keeps the mmap fd alive
+    map_addr: *mut libc::c_void,
+    map_len: usize,
+    proxy: ClientProxy,
+}
+// SAFETY: the mmap pointer is stable for the Track's lifetime; access is serialized
+// through the registry mutex + a single client thread (the AudioFlinger ring contract).
+unsafe impl Send for Track {}
+
+impl Drop for Track {
+    fn drop(&mut self) {
+        if !self.map_addr.is_null() {
+            unsafe { libc::munmap(self.map_addr, self.map_len) };
+        }
+    }
+}
+
+type Registry = Mutex<(u32, HashMap<u32, Track>)>;
+fn registry() -> &'static Registry {
+    static R: OnceLock<Registry> = OnceLock::new();
+    R.get_or_init(|| Mutex::new((1, HashMap::new())))
+}
+fn insert(t: Track) -> Handle {
+    let mut g = registry().lock().unwrap();
+    let id = g.0;
+    g.0 = g.0.wrapping_add(1).max(1);
+    g.1.insert(id, t);
+    id
+}
+fn with_proxy<R>(h: Handle, f: impl FnOnce(&mut ClientProxy) -> R) -> Option<R> {
+    let mut g = registry().lock().ok()?;
+    g.1.get_mut(&h).map(|t| f(&mut t.proxy))
+}
+fn with_binder<R>(h: Handle, f: impl FnOnce(&rsbinder::Strong<dyn IAudioTrack>) -> R) -> Option<R> {
+    let g = registry().lock().ok()?;
+    g.1.get(&h).map(|t| f(&t._binder))
+}
+
+// ── AudioFlinger service ───────────────────────────────────────────────────────
+
+fn flinger() -> Option<rsbinder::Strong<dyn IAudioFlingerService>> {
+    match rsbinder::hub::get_interface::<dyn IAudioFlingerService>("media.audio_flinger") {
+        Ok(s) => Some(s),
+        Err(e) => {
+            log::warn!("audioclient: media.audio_flinger unavailable: {e:?}");
+            None
+        }
+    }
+}
+
+// No-op IAudioTrackCallback (required, non-null in CreateTrackRequest; the server only
+// calls it on codec-format changes, which we ignore).
+struct NoopCallback;
+impl rsbinder::Interface for NoopCallback {}
+#[async_trait::async_trait]
+impl IAudioTrackCallbackAsyncService for NoopCallback {
+    async fn r#onCodecFormatChanged(&self, _audio_metadata: &[u8]) -> rsbinder::status::Result<()> {
+        Ok(())
+    }
+}
+
+// The Bn server (generated with async support) needs a BinderAsyncRuntime even though
+// our callback never awaits. A shared current-thread tokio runtime, like the host's.
+struct CbRuntime;
+impl rsbinder::BinderAsyncRuntime for CbRuntime {
+    fn block_on<F: std::future::Future>(&self, f: F) -> F::Output {
+        static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+        let rt = RT.get_or_init(|| {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio rt")
+        });
+        rt.block_on(f)
+    }
+}
+
+fn pcm_f32() -> AudioFormatDescription {
+    AudioFormatDescription { r#type: AudioFormatType::PCM, r#pcm: PcmType::FLOAT_32_BIT, r#encoding: String::new() }
+}
+fn channel_layout(channels: u32) -> ChannelLayout {
+    use crate::aidl::android::media::audio::common::AudioChannelLayout as cl;
+    ChannelLayout::LayoutMask(if channels >= 2 { cl::LAYOUT_STEREO } else { cl::LAYOUT_MONO })
+}
+
+// ── Public ops (delegated to from lib.rs `imp`) ────────────────────────────────
+
+pub fn open_output(cfg: OutputConfig) -> Handle {
+    let Some(af) = flinger() else { return 0 };
+    let channels = cfg.channels.max(1);
+    let frame_size = (channels * 4) as usize; // PCM F32
+
+    let req = CreateTrackRequest {
+        r#attr: AudioAttributes {
+            r#contentType: AudioContentType(cfg.content_type),
+            r#usage: AudioUsage(cfg.usage),
+            r#source: AudioSource::DEFAULT,
+            r#flags: 0,
+            r#tags: Vec::new(),
+        },
+        r#config: AudioConfig {
+            r#base: AudioConfigBase {
+                r#sampleRate: cfg.sample_rate as i32,
+                r#channelMask: channel_layout(channels),
+                r#format: pcm_f32(),
+            },
+            r#frameCount: 0, // let the server pick the buffer size
+            ..Default::default()
+        },
+        r#clientInfo: AudioClient { r#clientTid: 0, r#attributionSource: Default::default() },
+        r#sharedBuffer: None,
+        r#notificationsPerBuffer: 0,
+        r#speed: 1.0,
+        r#audioTrackCallback: Some(BnAudioTrackCallback::new_async_binder(NoopCallback, CbRuntime)),
+        r#opPackageName: String::new(),
+        r#flags: 0, // AUDIO_OUTPUT_FLAG_NONE
+        r#frameCount: 0,
+        r#notificationFrameCount: 0,
+        r#selectedDeviceId: 0,
+        r#sessionId: AUDIO_SESSION_ALLOCATE,
+    };
+
+    let resp = match af.r#createTrack(&req) {
+        Ok(r) => r,
+        Err(e) => { log::warn!("audioclient: createTrack failed: {e:?}"); return 0; }
+    };
+    let Some(binder) = resp.r#audioTrack else {
+        log::warn!("audioclient: createTrack returned no IAudioTrack");
+        return 0;
+    };
+    let frame_count = resp.r#frameCount as usize;
+    if frame_count == 0 {
+        log::warn!("audioclient: createTrack returned frameCount=0");
+        return 0;
+    }
+
+    match map_track(binder, frame_count, frame_size, /*is_out=*/ true) {
+        Some(t) => {
+            let h = insert(t);
+            log::info!(
+                "audioclient: output track {h} ready — frameCount={frame_count} rate={} ch={channels}",
+                resp.r#sampleRate,
+            );
+            h
+        }
+        None => 0,
+    }
+}
+
+/// Shared: getCblk → mmap → ClientProxy.
+fn map_track(
+    binder: rsbinder::Strong<dyn IAudioTrack>,
+    frame_count: usize,
+    frame_size: usize,
+    is_out: bool,
+) -> Option<Track> {
+    let region = match binder.r#getCblk() {
+        Ok(Some(r)) => r,
+        other => { log::warn!("audioclient: getCblk failed: {other:?}"); return None; }
+    };
+    let size = region.r#size as usize;
+    let offset = region.r#offset as i64;
+    let fd: OwnedFd = region.r#fd?.into();
+
+    // The buffer immediately follows the control block in the same region
+    // (AudioTrack.cpp: `buffers = cblk + 1`), so:
+    //   region size = sizeof(audio_track_cblk_t) + frameCount*frameSize.
+    let buffer_bytes = frame_count * frame_size;
+    if size <= buffer_bytes {
+        log::warn!("audioclient: getCblk region ({size}) <= buffer ({buffer_bytes})");
+        return None;
+    }
+    let cblk_size = size - buffer_bytes;
+
+    // SAFETY: mmap the shared region read/write (the producer writes both the data
+    // ring and the write counter; AudioFlinger maps it the same way).
+    let addr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            size,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fd.as_raw_fd(),
+            offset,
+        )
+    };
+    if addr == libc::MAP_FAILED {
+        log::warn!("audioclient: mmap failed (size={size} off={offset})");
+        return None;
+    }
+    let base = addr as *mut u8;
+    let buffers = unsafe { base.add(cblk_size) };
+    let proxy = ClientProxy::new(base, cblk_size, buffers, frame_count, frame_size, is_out);
+
+    Some(Track { _binder: binder, _fd: fd, map_addr: addr, map_len: size, proxy })
+}
+
+pub fn write(track: Handle, pcm: &[f32]) -> usize {
+    // f32 little-endian == native bytes on aarch64.
+    let bytes = unsafe { std::slice::from_raw_parts(pcm.as_ptr() as *const u8, std::mem::size_of_val(pcm)) };
+    with_proxy(track, |p| p.write(bytes)).unwrap_or(0)
+}
+
+pub fn open_input(cfg: InputConfig) -> Handle {
+    // TODO: symmetric to open_output via IAudioFlingerService.createRecord →
+    // IAudioRecord (CreateRecordRequest). Same getCblk→mmap→ClientProxy(is_out=false).
+    log::warn!("audioclient::open_input {cfg:?} — createRecord path not yet implemented");
+    0
+}
+
+pub fn read(capture: Handle, max_frames: u32) -> Vec<f32> {
+    with_proxy(capture, |p| {
+        let fs = p.frame_size();
+        let mut bytes = vec![0u8; max_frames as usize * fs];
+        let frames = p.read(&mut bytes, max_frames as usize);
+        let n_samples = frames * fs / 4;
+        let mut out = vec![0f32; n_samples];
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr() as *mut u8, n_samples * 4);
+        }
+        out
+    })
+    .unwrap_or_default()
+}
+
+pub fn start(track: Handle) -> bool {
+    with_binder(track, |b| match b.r#start() {
+        Ok(0) => true,
+        other => { log::warn!("audioclient: IAudioTrack.start {other:?}"); false }
+    })
+    .unwrap_or(false)
+}
+
+pub fn stop(track: Handle) -> bool {
+    with_binder(track, |b| b.r#stop().is_ok()).unwrap_or(false)
+}
+
+pub fn close(track: Handle) {
+    // Drop removes the registry entry (munmap); IAudioTrack binder releases on drop.
+    let removed = registry().lock().ok().and_then(|mut g| g.1.remove(&track));
+    drop(removed);
+}
+
+pub fn set_volume(_track: Handle, _level: f32) {
+    // TODO: AudioTrackClientProxy::setVolumeLR (mVolumeLR in the cblk) or the
+    // server-side setVolume; not wired yet.
+}
+
+pub fn set_output_device(_track: Handle, _port_id: i32) -> bool {
+    // TODO: IAudioFlingerService has no per-track setOutputDevice; route via
+    // IAudioPolicyService (host policy path) instead.
+    false
+}
+
+pub fn get_timestamp(_track: Handle) -> Option<(i64, i64)> {
+    // TODO: IAudioTrack.getTimestamp(AudioTimestampInternal).
+    None
+}
