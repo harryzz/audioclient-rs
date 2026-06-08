@@ -1,12 +1,23 @@
-// Stub for android.content.AttributionSourceState — the real one lives
-// in frameworks/base/core/java/android/content/. Referenced by
-// aaudio.StreamRequest. An attempted full-shape version in B5 failed
-// with BAD_TYPE because rsbinder-aidl 0.7.0 can't emit the recursive
-// `AttributionSourceState[] next` field (Vec<Box<Self>> lacks
-// Serialize/Deserialize), and substituting `int[]` for `next` broke
-// the wire format. Reverting to empty: the AAudio service auto-fills
-// pid/uid from the binder caller context, which gets us as far as
-// the SHARED-mode dispatch — the remaining MMAP-only behavior on
-// the Pixel 2 XL is a device limitation, not a parcel-shape issue.
+/*
+ * Copyright (C) 2021 The Android Open Source Project
+ * Licensed under the Apache License, Version 2.0.
+ */
 package android.content;
-parcelable AttributionSourceState;
+
+// Structured (recursive) AttributionSourceState — must match the platform layout
+// (frameworks/native/libs/permission). A non-empty packageName + uid here is what
+// unmutes the track: AudioFlinger's OpPlayAudioMonitor mutes whenever
+// attributionSource.packageName is empty (Tracks.cpp checkPlayAudioForUsage:
+// `hasAppOps = mPackageName.size() && checkAudioOp(...)==MODE_ALLOWED`). The
+// self-referential `next` array is a recursive parcelable (needs the Box-array
+// support in our rsbinder build).
+parcelable AttributionSourceState {
+    int pid = -1;
+    int uid = -1;
+    int deviceId = 0;
+    @nullable @utf8InCpp String packageName;
+    @nullable @utf8InCpp String attributionTag;
+    @nullable IBinder token;
+    @nullable @utf8InCpp String[] renouncedPermissions;
+    AttributionSourceState[] next;
+}

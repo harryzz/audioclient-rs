@@ -25,20 +25,23 @@ pub const CBLK_INVALID: i32 = 0x04; // server invalidated the track → re-creat
 pub const CBLK_DISABLED: i32 = 0x08; // server disabled the track after underrun → re-start
 pub const CBLK_OVERRUN: i32 = 0x100; // server: input overrun
 
-// `u` union = `int mAlign[8]` (AudioTrackSharedStreaming fits in it).
-const U_SIZE: usize = 32;
-// Offsets within `u.mStreaming` (AudioTrackSharedStreaming).
-const U_FRONT: usize = 0; // read by consumer (output: server / input: client)
-const U_REAR: usize = 4; // written by producer (output: client / input: server)
-// Head fields (fixed offsets).
+// ── `audio_track_cblk_t` field offsets (API 33–35 ABI) ───────────────────────
+// These are the *real* `offsetof()` values of the device's `audio_track_cblk_t`
+// (the union `u` is NOT 32 bytes — `AudioTrackSharedStatic` makes it 48 — so the
+// fields can't be anchored to the block end). The struct is fixed for the API
+// range this crate targets; treat these as the single ABI source of truth. The
+// data buffer immediately follows the struct at `cblk + CBLK_SIZE` (`buffers =
+// cblk + 1`), independent of how the kernel sized the shared region.
+pub(crate) const CBLK_SIZE: usize = 232; // sizeof(audio_track_cblk_t)
 const OFF_SERVER: usize = 0; // mServer (u32)
 #[allow(dead_code)]
 const OFF_FUTEX: usize = 8; // mFutex (i32) — unused (non-blocking client)
-// Tail fields, measured back from the END of the control block.
-const FROM_END_BUFSIZE: usize = U_SIZE + 16; // mBufferSizeInFrames (u32)
-const FROM_END_FLAGS: usize = U_SIZE + 8; // mFlags (i32)
+const OFF_BUFFER_SIZE: usize = 168; // mBufferSizeInFrames (u32)
+const OFF_FLAGS: usize = 176; // mFlags (i32)
 #[allow(dead_code)]
-const FROM_END_STATE: usize = U_SIZE + 4; // mState (i32)
+const OFF_STATE: usize = 180; // mState (atomic i32)
+const OFF_FRONT: usize = 184; // u.mStreaming.mFront (i32) — consumer cursor
+const OFF_REAR: usize = 188; // u.mStreaming.mRear (i32)  — producer cursor
 
 /// Why `obtain_buffer` returned no buffer. Mirrors the relevant `ClientProxy`
 /// status codes.
@@ -94,8 +97,10 @@ impl ClientProxy {
         frame_size: usize,
         is_out: bool,
     ) -> Self {
-        assert!(cblk_size >= U_SIZE + 16, "cblk_size too small for the tail block");
-        let p = ClientProxy {
+        debug_assert!(cblk_size >= CBLK_SIZE, "control block smaller than the ABI struct");
+        // The server initializes mBufferSizeInFrames; the C++ ClientProxy ctor does
+        // NOT write it. We read it in obtain_buffer (with a frameCount fallback).
+        ClientProxy {
             cblk,
             cblk_size,
             buffers,
@@ -105,12 +110,7 @@ impl ClientProxy {
             is_out,
             unreleased: 0,
             shutdown: false,
-        };
-        // ClientProxy ctor: publish the effective buffer size (clipped to [16,
-        // frameCount]) so the server honours the fill limit.
-        let bs = frame_count.clamp(16, frame_count.max(16)) as u32;
-        p.at_u32(p.cblk_size - FROM_END_BUFSIZE).store(bs, Ordering::Relaxed);
-        p
+        }
     }
 
     pub fn frame_count(&self) -> usize { self.frame_count }
@@ -124,10 +124,10 @@ impl ClientProxy {
     fn at_u32(&self, off: usize) -> &AtomicU32 {
         unsafe { &*(self.cblk.add(off) as *const AtomicU32) }
     }
-    fn front(&self) -> &AtomicI32 { self.at_i32(self.cblk_size - U_SIZE + U_FRONT) }
-    fn rear(&self) -> &AtomicI32 { self.at_i32(self.cblk_size - U_SIZE + U_REAR) }
-    fn flags(&self) -> &AtomicI32 { self.at_i32(self.cblk_size - FROM_END_FLAGS) }
-    fn buffer_size(&self) -> &AtomicU32 { self.at_u32(self.cblk_size - FROM_END_BUFSIZE) }
+    fn front(&self) -> &AtomicI32 { self.at_i32(OFF_FRONT) }
+    fn rear(&self) -> &AtomicI32 { self.at_i32(OFF_REAR) }
+    fn flags(&self) -> &AtomicI32 { self.at_i32(OFF_FLAGS) }
+    fn buffer_size(&self) -> &AtomicU32 { self.at_u32(OFF_BUFFER_SIZE) }
 
     /// `mServer` — the server's progress counter ("for entertainment only").
     pub fn server_frames(&self) -> u32 { self.at_u32(OFF_SERVER).load(Ordering::Acquire) }
@@ -173,7 +173,12 @@ impl ClientProxy {
             self.flags().fetch_or(CBLK_OVERRUN, Ordering::Relaxed);
         }
 
-        let adjustable = self.buffer_size().load(Ordering::Acquire) as i64;
+        // mBufferSizeInFrames is the server's effective fill limit; clamp to the
+        // real ring size, and fall back to frameCount if the server left it unset.
+        let mut adjustable = self.buffer_size().load(Ordering::Acquire) as i64;
+        if adjustable <= 0 || adjustable > self.frame_count as i64 {
+            adjustable = self.frame_count as i64;
+        }
         let avail = if self.is_out { adjustable - filled } else { filled };
         if avail <= 0 {
             return Err(ObtainError::WouldBlock);
@@ -295,18 +300,16 @@ mod tests {
             let buffers = unsafe { base.add(self.cblk_size) };
             ClientProxy::new(base, self.cblk_size, buffers, self.frame_count, self.frame_size, is_out)
         }
-        // server side helpers (write counters directly into the fake cblk)
+        // server side helpers (write counters directly into the fake cblk, at the
+        // real ABI offsets).
         fn set_front(&mut self, v: i32) {
-            let off = self.cblk_size - U_SIZE + U_FRONT;
-            self.mem[off..off + 4].copy_from_slice(&v.to_ne_bytes());
+            self.mem[OFF_FRONT..OFF_FRONT + 4].copy_from_slice(&v.to_ne_bytes());
         }
         fn rear(&self) -> i32 {
-            let off = self.cblk_size - U_SIZE + U_REAR;
-            i32::from_ne_bytes(self.mem[off..off + 4].try_into().unwrap())
+            i32::from_ne_bytes(self.mem[OFF_REAR..OFF_REAR + 4].try_into().unwrap())
         }
         fn set_flags(&mut self, v: i32) {
-            let off = self.cblk_size - FROM_END_FLAGS;
-            self.mem[off..off + 4].copy_from_slice(&v.to_ne_bytes());
+            self.mem[OFF_FLAGS..OFF_FLAGS + 4].copy_from_slice(&v.to_ne_bytes());
         }
     }
 
@@ -372,8 +375,7 @@ mod tests {
     fn input_reads_available() {
         let mut f = Fake::new(256, 64, 2); // capture, 2 bytes/frame
         // server (producer for input) wrote 10 frames → rear=10
-        let off = f.cblk_size - U_SIZE + U_REAR;
-        f.mem[off..off + 4].copy_from_slice(&10i32.to_ne_bytes());
+        f.mem[OFF_REAR..OFF_REAR + 4].copy_from_slice(&10i32.to_ne_bytes());
         let mut p = f.proxy(false);
         let mut out = vec![0u8; 64 * 2];
         assert_eq!(p.read(&mut out, 1000), 10);

@@ -37,7 +37,9 @@ use crate::aidl::android::media::audio::common::{
     PcmType::PcmType,
 };
 
-const AUDIO_SESSION_ALLOCATE: i32 = -1; // server allocates a new session
+const AUDIO_SESSION_ALLOCATE: i32 = 0; // AUDIO_SESSION_ALLOCATE — server allocates a new session
+                                       // (system/media/audio: == 0, NOT -1; -1 is a real
+                                       // session id the server rejects with BAD_VALUE)
 
 // ── Track registry ───────────────────────────────────────────────────────────
 
@@ -164,6 +166,23 @@ fn offload_info(sample_rate: u32, channels: u32) -> AudioOffloadInfo {
     }
 }
 
+use crate::aidl::android::content::AttributionSourceState::AttributionSourceState;
+
+/// Build a valid `AttributionSourceState` for the calling process. AudioFlinger's
+/// `OpPlayAudioMonitor` mutes any track whose `attributionSource.packageName` is empty
+/// (regardless of the app-op check), so a non-empty package is required to be audible.
+/// uid/pid come from the running process; the server re-derives them for non-root
+/// callers, and the package gates the OP_PLAY_AUDIO check (allowed by the wart shim
+/// under --no-art).
+fn attribution_source() -> AttributionSourceState {
+    AttributionSourceState {
+        r#uid: unsafe { libc::geteuid() } as i32,
+        r#pid: unsafe { libc::getpid() },
+        r#packageName: Some("android".to_string()),
+        ..Default::default()
+    }
+}
+
 // ── Public ops (delegated to from lib.rs `imp`) ────────────────────────────────
 
 pub fn open_output(cfg: OutputConfig) -> Handle {
@@ -185,7 +204,7 @@ pub fn open_output(cfg: OutputConfig) -> Handle {
             r#offloadInfo: offload_info(cfg.sample_rate, channels),
             r#frameCount: 0, // let the server pick the buffer size
         },
-        r#clientInfo: AudioClient { r#clientTid: 0, r#attributionSource: Default::default() },
+        r#clientInfo: AudioClient { r#clientTid: -1, r#attributionSource: attribution_source() },
         r#sharedBuffer: None,
         r#notificationsPerBuffer: 0,
         r#speed: 1.0,
@@ -240,15 +259,15 @@ fn map_track(
     let offset = region.r#offset as i64;
     let fd: OwnedFd = region.r#fd?.into();
 
-    // The buffer immediately follows the control block in the same region
-    // (AudioTrack.cpp: `buffers = cblk + 1`), so:
-    //   region size = sizeof(audio_track_cblk_t) + frameCount*frameSize.
-    let buffer_bytes = frame_count * frame_size;
-    if size <= buffer_bytes {
-        log::warn!("audioclient: getCblk region ({size}) <= buffer ({buffer_bytes})");
+    // The buffer immediately follows the control block at a FIXED offset
+    // (AudioTrack.cpp: `buffers = cblk + 1` == `cblk + sizeof(audio_track_cblk_t)`).
+    // Do NOT derive the cblk size by subtracting frameCount*frameSize — the server's
+    // ring may be larger than frameCount frames, which would mis-place every field.
+    let cblk_size = crate::cblk::CBLK_SIZE;
+    if size <= cblk_size {
+        log::warn!("audioclient: getCblk region ({size}) <= cblk ({cblk_size})");
         return None;
     }
-    let cblk_size = size - buffer_bytes;
 
     // SAFETY: mmap the shared region read/write (the producer writes both the data
     // ring and the write counter; AudioFlinger maps it the same way).
@@ -333,4 +352,108 @@ pub fn set_output_device(_track: Handle, _port_id: i32) -> bool {
 pub fn get_timestamp(_track: Handle) -> Option<(i64, i64)> {
     // TODO: IAudioTrack.getTimestamp(AudioTimestampInternal).
     None
+}
+
+/// Diagnostic: send several `CreateTrackRequest` variants and log which one stops
+/// returning the silent server-side `BAD_VALUE`, to isolate the offending field.
+/// (audioserver's `createTrack` rejects the request before any of its own logging
+/// fires, so the field can't be found from logcat — this binary-searches it.)
+pub fn probe_matrix() {
+    ensure_binder();
+    log::warn!(
+        "matrix: rsbinder android_sdk_version={} (sdk_at_least(30)={}) — gates the \
+         post-binder stability int32 in writeStrongBinder",
+        rsbinder::get_android_sdk_version(),
+        rsbinder::sdk_at_least(30),
+    );
+    let Some(af) = flinger() else { log::warn!("matrix: media.audio_flinger unavailable"); return };
+    let sr = 48_000u32;
+    let ch = 2u32;
+    let uid = unsafe { libc::geteuid() } as i32;
+    let pid = unsafe { libc::getpid() } as i32;
+
+    let fmt_f32 = || AudioFormatDescription {
+        r#type: AudioFormatType::PCM, r#pcm: PcmType::FLOAT_32_BIT, r#encoding: String::new(),
+    };
+    let fmt_i16 = || AudioFormatDescription {
+        r#type: AudioFormatType::PCM, r#pcm: PcmType::INT_16_BIT, r#encoding: String::new(),
+    };
+
+    let mk = |variant: &str| -> CreateTrackRequest {
+        let mut r = CreateTrackRequest {
+            r#attr: AudioAttributes {
+                r#contentType: AudioContentType(2),
+                r#usage: AudioUsage(1),
+                r#source: AudioSource::DEFAULT,
+                r#flags: 0,
+                r#tags: Vec::new(),
+            },
+            r#config: AudioConfig {
+                r#base: config_base(sr, ch),
+                r#offloadInfo: offload_info(sr, ch),
+                r#frameCount: 0,
+            },
+            r#clientInfo: AudioClient { r#clientTid: -1, r#attributionSource: attribution_source() },
+            r#sharedBuffer: None,
+            r#notificationsPerBuffer: 0,
+            r#speed: 1.0,
+            r#audioTrackCallback: Some(BnAudioTrackCallback::new_async_binder(NoopCallback, CbRuntime)),
+            r#opPackageName: String::new(),
+            r#flags: 0,
+            r#frameCount: 0,
+            r#notificationFrameCount: 0,
+            r#selectedDeviceId: 0,
+            r#sessionId: AUDIO_SESSION_ALLOCATE,
+        };
+        match variant {
+            "baseline" => {}
+            "clientTid-1" => { r.r#clientInfo.r#clientTid = -1; }
+            "attrSource" => {
+                r.r#clientInfo.r#clientTid = -1;
+                let _ = (uid, pid);
+            }
+            "opPackage" => { r.r#opPackageName = "android".to_string(); }
+            "i16" => {
+                r.r#config.r#base.r#format = fmt_i16();
+                r.r#config.r#offloadInfo.r#base.r#format = fmt_i16();
+            }
+            "fast" => { r.r#flags = 4; /* AUDIO_OUTPUT_FLAG_FAST */ }
+            "cb-none" => { r.r#audioTrackCallback = None; }
+            "tags1" => { r.r#attr.r#tags = vec!["AB".to_string()]; let _ = fmt_f32(); }
+            _ => {}
+        }
+        r
+    };
+
+    // Hexdump the serialized request (cb-none = deterministic, no binder pointer
+    // noise) so it can be diffed byte-for-byte against the device's own libaudioclient
+    // serialization. Logs data_size + object table + hex.
+    for dump in ["cb-none", "baseline"] {
+        let req = mk(dump);
+        let mut p = rsbinder::Parcel::new();
+        match p.write(&req) {
+            Ok(()) => {
+                let n = p.data_size();
+                let bytes = unsafe { std::slice::from_raw_parts(p.as_ptr(), n) };
+                let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join("");
+                log::warn!("hexdump[{dump}]: data_size={n}");
+                // chunk the hex so logcat doesn't truncate
+                for (i, c) in hex.as_bytes().chunks(160).enumerate() {
+                    log::warn!("hex[{dump}]#{i}: {}", std::str::from_utf8(c).unwrap());
+                }
+            }
+            Err(e) => log::warn!("hexdump[{dump}]: serialize ERR {e:?}"),
+        }
+    }
+
+    for v in ["baseline", "cb-none", "tags1", "clientTid-1", "attrSource", "opPackage", "i16", "fast"] {
+        let req = mk(v);
+        match af.r#createTrack(&req) {
+            Ok(resp) => log::warn!(
+                "matrix[{v}]: OK — frameCount={} sampleRate={} hasTrack={}",
+                resp.r#frameCount, resp.r#sampleRate, resp.r#audioTrack.is_some(),
+            ),
+            Err(e) => log::warn!("matrix[{v}]: ERR {e:?}"),
+        }
+    }
 }
