@@ -578,6 +578,18 @@ pub fn pending_frames(track: Handle) -> u32 {
     with_proxy(track, |p| p.pending_frames()).unwrap_or(0)
 }
 
+/// System-level microphone mute (`IAudioFlingerService.setMicMute`) — the HAL stops
+/// capturing (all record streams read silence). Global, not per-track; the phone-call
+/// mute semantic.
+pub fn set_mic_mute(muted: bool) {
+    ensure_binder();
+    if let Some(af) = flinger() {
+        if let Err(e) = af.r#setMicMute(muted) {
+            log::warn!("audioclient: setMicMute({muted}) failed: {e:?}");
+        }
+    }
+}
+
 pub fn set_output_device(_track: Handle, _port_id: i32) -> bool {
     // TODO: IAudioFlingerService has no per-track setOutputDevice; route via
     // IAudioPolicyService (host policy path) instead.

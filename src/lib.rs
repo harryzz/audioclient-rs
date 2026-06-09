@@ -88,6 +88,9 @@ pub fn get_timestamp(track: Handle) -> Option<(i64, i64)> { imp::get_timestamp(t
 /// Frames currently buffered in the ring (output: written-not-consumed; input:
 /// captured-not-read). `0` if invalid.
 pub fn pending_frames(track: Handle) -> u32 { imp::pending_frames(track) }
+/// System-level mic mute (`IAudioFlingerService.setMicMute`): the HAL stops capturing
+/// (global — all record streams read silence).
+pub fn set_mic_mute(muted: bool) { imp::set_mic_mute(muted) }
 /// Diagnostic: send several `createTrack` request variants and log which one the
 /// server accepts (isolates a rejected field). Temporary tooling; Android-only.
 pub fn probe_matrix() { imp::probe_matrix() }
@@ -127,5 +130,6 @@ mod imp {
     pub fn set_output_device(_track: Handle, _port_id: i32) -> bool { false }
     pub fn get_timestamp(_track: Handle) -> Option<(i64, i64)> { None }
     pub fn pending_frames(_track: Handle) -> u32 { 0 }
+    pub fn set_mic_mute(_muted: bool) {}
     pub fn probe_matrix() {}
 }
