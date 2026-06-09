@@ -46,7 +46,11 @@ lives in the host's `IAudioPolicyService` path (`audio_policy_impl.rs`). Status 
 - **Per-track volume** — `set_volume` via cblk `mVolumeLR` (`gain_from_float`, unity `0xE000`,
   no binder). ✅ *Open:* `applyVolumeShaper` (ramps/fades/ducking).
 
-### Tier 2 — media-framework features ⏳ barely started
+### Tier 2 — media-framework features ⏸ POSTPONED (stays on the roadmap)
+> Deferred by decision: these serve a media-player app (Spotify-like) that doesn't exist
+> yet. The cblk telemetry below is done; the rest is picked up when a media consumer
+> actually needs it — not built speculatively. (VoIP, the other driver, is complete.)
+
 - `setPlaybackRateParameters` (speed + pitch/time-stretch) — playback speed/podcasts. ⏳
 - **cblk telemetry** — `pending_frames` (rear−front) ✅, `frame_count` (ring capacity) ✅,
   **`underruns()` → `(mUnderrunFrames, mUnderrunCount)` ✅** (XRUN metrics; quantifies playback
@@ -99,7 +103,7 @@ lives in the host's `IAudioPolicyService` path (`audio_policy_impl.rs`). Status 
 - Cross-cutting: `attribution_source()` should derive uid/package from the calling guest, not
   the `"android"`/`geteuid()` default. ⏳
 
-**Net:** Tiers 1 & 3 complete; Tier 4 AEC/NS done (calls). The only open territory is Tier 2
-(media-player polish: playback rate, resample, dual-mono, presentation) — speculative until a
-media app needs it — plus the explicit-effect leftovers (AGC / EQ aux). Nothing open blocks
-calls or basic media playback.
+**Net:** Tiers 1 & 3 complete; Tier 4 AEC/NS done (calls). Tier 2 (media-player polish:
+playback rate, resample, dual-mono, presentation) is **postponed** — kept on the roadmap,
+picked up when a media app needs it — along with the explicit-effect leftovers (AGC / EQ aux).
+Nothing open blocks calls or basic media playback.
