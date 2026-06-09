@@ -64,9 +64,16 @@ lives in the host's `IAudioPolicyService` path (`audio_policy_impl.rs`). Status 
 - `IAudioTrackCallback.onCodecFormatChanged` — no-op ⏳ (needed once offload is used).
 - **Blocking I/O via cblk `mFutex`** — ⏳ still polling + pump.
 
-### Tier 4 — effects (VoIP quality) ⏳ not started
-- `createEffect`/`queryEffect`/`getEffectDescriptor`/`attachAuxEffect` — attach **AEC/NS/AGC**
-  to a capture session (echo-cancel/noise-suppress for calls), or reverb/EQ aux for media. ⏳
+### Tier 4 — effects (VoIP quality) ✅ AEC/NS done (call quality)
+- **AEC + NS for calls** ✅ — opening capture with `AUDIO_SOURCE_VOICE_COMMUNICATION` (the
+  consumer's call/voice source) makes the device's `audio_effects.xml` `<preprocess>` map
+  auto-attach + enable the platform Acoustic Echo Canceler + Noise Suppression on the record
+  session — no manual `createEffect` needed. Device-verified (dumpsys shows both effects
+  enabled; echo-reference wired). The consumer just picks the voice source; the crate's
+  `open_input` already passes it through. *(In wart, the capture-drain pump in `audio_impl.rs`
+  keeps the small voip ring from overflowing — the input-side robustness layer.)*
+- `createEffect`/`queryEffect`/`getEffectDescriptor`/`attachAuxEffect` — explicit effect
+  attach (AGC, or reverb/EQ aux for media; manual AEC where the source preset isn't enough). ⏳
 - Related: capture `VOICE_COMMUNICATION`/AEC **source** (needs a WIT signal from the guest). ⏳
 
 ### Deliberately OUT — policy (host `IAudioPolicyService` path)
@@ -81,5 +88,5 @@ lives in the host's `IAudioPolicyService` path (`audio_policy_impl.rs`). Status 
   the `"android"`/`geteuid()` default. ⏳
 
 **Net:** Tier 1 done; Tier 3 essentially done (futex-blocking + `onCodecFormatChanged` remain);
-Tiers 2 and 4 are the open territory (media-player polish / call-quality effects). Nothing open
+Tier 4 AEC/NS done (calls); Tier 2 (media-player polish) is the main open territory. Nothing open
 blocks calls or basic media playback.
