@@ -8,8 +8,11 @@ and drives the shared `audio_track_cblk_t` ring directly — the same wire path 
 `android::AudioTrack` uses, one level below Java `android.media.AudioTrack` (which needs the
 Java runtime) and beside AAudio's `AAudioStream` (which adds an AAudioService control-plane hop).
 
-> **Status: SCAFFOLD.** Public API + binder/codegen wiring are in place; the AudioFlinger
-> client and the `audio_track_cblk_t` proxy are `TODO`. On Android the calls warn + no-op for now.
+> **Status: WORKING — device-verified (Android 15, wart `--no-art`, Pixel 2 XL).**
+> Both planes run on real hardware: output (`createTrack` → cblk ring → `write`, audible)
+> and capture (`createRecord` → `IAudioRecord`, live mic). It is the default audio backend
+> in wart-host and has been validated end-to-end on a live Signal call (playback + mic +
+> routing + mute + proximity). See the tiered roadmap below for what's done vs open.
 
 ## Reuse constraints (platform-ABI crate, not a stable-API one)
 - **Android-native only** (links rsbinder); off-android every call is a no-op.
@@ -24,3 +27,59 @@ AOSP version, run `./vendor-aidl.sh <aosp-root>` (the AOSP version **must match 
 device's audioserver**) and commit the updated `./aidl/`. The minimal stand-in stubs under
 `./aidl/aidl-stubs/` (for framework types not shipped in the AOSP AIDL trees) are crate-owned
 and not refreshed by the script.
+
+## Tiered roadmap
+
+The feature ladder, grounded in the real `libaudioclient` surface (the binder interfaces +
+the `audio_track_cblk_t` data plane). The crate is a **per-track/record data-plane client**;
+audio *policy* (volume indices, mode, routing, ports) is deliberately kept out — in wart it
+lives in the host's `IAudioPolicyService` path (`audio_policy_impl.rs`). Status as of
+2026-06-09.
+
+### Tier 1 — core per-track/record data plane ✅ COMPLETE
+- **Capture** — `createRecord` → `IAudioRecord` + cblk(`is_out=false`); `open_input`/`read`
+  (16-bit mic → f32). ✅ device-verified. *Open:* `getActiveMicrophones`,
+  `setPreferredMicrophoneDirection`/`FieldDimension` (beam/zoom), `shareAudioHistory`.
+- **Transport** — `pause`/`flush` (`IAudioTrack`). ✅
+- **Clock** — `get_timestamp`. ✅ via cblk `mServer` + `CLOCK_MONOTONIC` (`IAudioTrack.getTimestamp`
+  is offload-only — returns `-38 INVALID_OPERATION` for normal mixed tracks).
+- **Per-track volume** — `set_volume` via cblk `mVolumeLR` (`gain_from_float`, unity `0xE000`,
+  no binder). ✅ *Open:* `applyVolumeShaper` (ramps/fades/ducking).
+
+### Tier 2 — media-framework features ⏳ barely started
+- `setPlaybackRateParameters` (speed + pitch/time-stretch) — playback speed/podcasts. ⏳
+- **cblk telemetry** — `pending_frames` (rear−front) ✅, `frame_count` (ring capacity) ✅;
+  `mUnderrunFrames`/`mUnderrunCount` XRUN metrics ⏳ (would quantify HAL `out_write underrun`).
+- Dynamic sample rate (cblk `mSampleRate`) — resampling. ⏳
+- `getDualMonoMode`/`setDualMonoMode`, `setAudioDescriptionMixLevel` — accessibility. ⏳
+- `selectPresentation` — MPEG-H/AC-4 presentation selection. ⏳
+
+### Tier 3 — robustness (long-lived streams) ✅ mostly done
+- **Track-invalidation restore** — `CBLK_INVALID` → re-`createTrack` + re-mmap + swap into the
+  same handle; `CBLK_DISABLED` → re-start. ✅
+- **Host-side jitter buffer** — frameCount-sized pump that keeps the call-output ring full
+  (sizing the fill target to the *real* `frameCount`, not a fixed count, is what avoids the
+  `BUFFER TIMEOUT` track-removal that froze the ring). ✅ *Lives in wart-host `audio_impl.rs`,
+  not this crate — but it's the call-output robustness layer on top of this data plane.*
+- `IAudioTrackCallback.onCodecFormatChanged` — no-op ⏳ (needed once offload is used).
+- **Blocking I/O via cblk `mFutex`** — ⏳ still polling + pump.
+
+### Tier 4 — effects (VoIP quality) ⏳ not started
+- `createEffect`/`queryEffect`/`getEffectDescriptor`/`attachAuxEffect` — attach **AEC/NS/AGC**
+  to a capture session (echo-cancel/noise-suppress for calls), or reverb/EQ aux for media. ⏳
+- Related: capture `VOICE_COMMUNICATION`/AEC **source** (needs a WIT signal from the guest). ⏳
+
+### Deliberately OUT — policy (host `IAudioPolicyService` path)
+- `setStreamVolume`/`setMasterVolume`/`setMode`/`setVoiceVolume`, routing/ports — stay policy.
+- `set_output_device` — **stub** (returns `false`); per-track routing is done host-side via
+  `setDevicesRoleForStrategy`. Consistent with "policy is out."
+- ⚠️ **Avoid `setMode`/`setPhoneState`** — crashes audioserver under wart `--no-art` (task 97).
+- **Deviation:** `set_mic_mute` (`IAudioFlingerService.setMicMute`) *is* in the crate — a global
+  HAL-level knob kept as the capture-mute primitive (the analog to the routing strategy). The
+  one boundary exception.
+- Cross-cutting: `attribution_source()` should derive uid/package from the calling guest, not
+  the `"android"`/`geteuid()` default. ⏳
+
+**Net:** Tier 1 done; Tier 3 essentially done (futex-blocking + `onCodecFormatChanged` remain);
+Tiers 2 and 4 are the open territory (media-player polish / call-quality effects). Nothing open
+blocks calls or basic media playback.
