@@ -62,10 +62,21 @@ pub type Handle = u32;
 pub fn open_output(cfg: OutputConfig) -> Handle { imp::open_output(cfg) }
 /// Push interleaved f32 PCM into the output ring; returns frames accepted.
 pub fn write(track: Handle, pcm: &[f32]) -> usize { imp::write(track, pcm) }
+/// Blocking variant of [`write`]: when the ring is full, wait on the cblk futex
+/// (server-woken on drain) up to `timeout` instead of returning short. For a classic
+/// synchronous producer; the non-blocking [`write`] + a self-paced pump is the wart path.
+pub fn write_blocking(track: Handle, pcm: &[f32], timeout: core::time::Duration) -> usize {
+    imp::write_blocking(track, pcm, timeout)
+}
 /// Open an input (capture) stream. Returns a [`Handle`] (`0` on failure).
 pub fn open_input(cfg: InputConfig) -> Handle { imp::open_input(cfg) }
 /// Pull up to `max_frames` of interleaved f32 PCM from the capture ring.
 pub fn read(capture: Handle, max_frames: u32) -> Vec<f32> { imp::read(capture, max_frames) }
+/// Blocking variant of [`read`]: when the ring is empty, wait on the cblk futex
+/// (server-woken on capture) up to `timeout` instead of returning empty.
+pub fn read_blocking(capture: Handle, max_frames: u32, timeout: core::time::Duration) -> Vec<f32> {
+    imp::read_blocking(capture, max_frames, timeout)
+}
 /// Start the stream (begin pulling/pushing on the AudioFlinger MixerThread).
 pub fn start(track: Handle) -> bool { imp::start(track) }
 /// Stop the stream.
@@ -126,8 +137,10 @@ mod imp {
     use super::*;
     pub fn open_output(_cfg: OutputConfig) -> Handle { 0 }
     pub fn write(_track: Handle, _pcm: &[f32]) -> usize { 0 }
+    pub fn write_blocking(_track: Handle, _pcm: &[f32], _t: core::time::Duration) -> usize { 0 }
     pub fn open_input(_cfg: InputConfig) -> Handle { 0 }
     pub fn read(_capture: Handle, _max_frames: u32) -> Vec<f32> { Vec::new() }
+    pub fn read_blocking(_capture: Handle, _max_frames: u32, _t: core::time::Duration) -> Vec<f32> { Vec::new() }
     pub fn start(_track: Handle) -> bool { false }
     pub fn stop(_track: Handle) -> bool { false }
     pub fn pause(_track: Handle) -> bool { false }

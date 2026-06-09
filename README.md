@@ -56,15 +56,25 @@ lives in the host's `IAudioPolicyService` path (`audio_policy_impl.rs`). Status 
 - `getDualMonoMode`/`setDualMonoMode`, `setAudioDescriptionMixLevel` — accessibility. ⏳
 - `selectPresentation` — MPEG-H/AC-4 presentation selection. ⏳
 
-### Tier 3 — robustness (long-lived streams) ✅ mostly done
+### Tier 3 — robustness (long-lived streams) ✅ COMPLETE
 - **Track-invalidation restore** — `CBLK_INVALID` → re-`createTrack` + re-mmap + swap into the
   same handle; `CBLK_DISABLED` → re-start. ✅
 - **Host-side jitter buffer** — frameCount-sized pump that keeps the call-output ring full
   (sizing the fill target to the *real* `frameCount`, not a fixed count, is what avoids the
   `BUFFER TIMEOUT` track-removal that froze the ring). ✅ *Lives in wart-host `audio_impl.rs`,
   not this crate — but it's the call-output robustness layer on top of this data plane.*
-- `IAudioTrackCallback.onCodecFormatChanged` — no-op ⏳ (needed once offload is used).
-- **Blocking I/O via cblk `mFutex`** — ⏳ still polling + pump.
+- **Blocking I/O via cblk `mFutex`** ✅ — `obtain_buffer_blocking` + `write_blocking`/
+  `read_blocking`: when the ring is full (output) or empty (input) the client `FUTEX_WAIT`s
+  on `mFutex` (the shared, cross-process futex — `mClientInServer` is false for
+  AudioTrack/AudioRecord) and the server wakes it on drain/fill, instead of busy-polling.
+  Device-verified: 4.00 s of audio blocking-written in 3.87 s wall-clock (futex-paced, not
+  instant). The wart pumps deliberately stay non-blocking (they pace themselves); this is the
+  classic-AudioTrack synchronous path for other consumers.
+- `IAudioTrackCallback.onCodecFormatChanged` — **N/A by design**: it only fires for
+  offload/direct tracks (the codec runs in the DSP and can change format mid-stream). This
+  crate opens normal *mixed PCM* tracks, which the AudioFlinger mixer decodes — the server
+  never raises the callback, so there is nothing to handle. Revisit only if offload playback
+  is ever added.
 
 ### Tier 4 — effects (VoIP quality) ✅ AEC/NS done (call quality)
 - **AEC + NS for calls** ✅ — opening capture with `AUDIO_SOURCE_VOICE_COMMUNICATION` (the
@@ -89,6 +99,7 @@ lives in the host's `IAudioPolicyService` path (`audio_policy_impl.rs`). Status 
 - Cross-cutting: `attribution_source()` should derive uid/package from the calling guest, not
   the `"android"`/`geteuid()` default. ⏳
 
-**Net:** Tier 1 done; Tier 3 essentially done (futex-blocking + `onCodecFormatChanged` remain);
-Tier 4 AEC/NS done (calls); Tier 2 (media-player polish) is the main open territory. Nothing open
-blocks calls or basic media playback.
+**Net:** Tiers 1 & 3 complete; Tier 4 AEC/NS done (calls). The only open territory is Tier 2
+(media-player polish: playback rate, resample, dual-mono, presentation) — speculative until a
+media app needs it — plus the explicit-effect leftovers (AGC / EQ aux). Nothing open blocks
+calls or basic media playback.

@@ -354,6 +354,31 @@ pub fn write(track: Handle, pcm: &[f32]) -> usize {
     done
 }
 
+/// Blocking output write: waits on the cblk futex when the ring is full (up to
+/// `timeout`) instead of returning short, so a synchronous producer doesn't busy-poll.
+/// Same one-shot invalidation/disabled recovery as [`write`]. Returns frames written.
+/// (The wart pumps stay non-blocking — they pace themselves; this is for a classic
+/// blocking-AudioTrack-style consumer.)
+pub fn write_blocking(track: Handle, pcm: &[f32], timeout: std::time::Duration) -> usize {
+    let bytes = unsafe { std::slice::from_raw_parts(pcm.as_ptr() as *const u8, std::mem::size_of_val(pcm)) };
+    let mut done = with_proxy(track, |p| p.write_blocking(bytes, timeout)).unwrap_or(0);
+    let fs = with_proxy(track, |p| p.frame_size()).unwrap_or(0);
+    if fs != 0 && done < bytes.len() / fs {
+        let flags = with_proxy(track, |p| p.flags_now()).unwrap_or(0);
+        let recovered = if flags & CBLK_INVALID != 0 {
+            restore(track)
+        } else if flags & CBLK_DISABLED != 0 {
+            start(track)
+        } else {
+            false
+        };
+        if recovered {
+            done += with_proxy(track, |p| p.write_blocking(&bytes[done * fs..], timeout)).unwrap_or(0);
+        }
+    }
+    done
+}
+
 pub fn open_input(cfg: InputConfig) -> Handle {
     ensure_binder();
     let Some(af) = flinger() else { return 0 };
@@ -468,6 +493,44 @@ pub fn read(capture: Handle, max_frames: u32) -> Vec<f32> {
         let n = n_bytes / 4;
         let mut out = vec![0f32; n];
         // f32 little-endian == native bytes on aarch64.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr() as *mut u8, n * 4);
+        }
+        out
+    }
+}
+
+/// Blocking input read: waits on the cblk futex when the ring is empty (up to
+/// `timeout`) instead of returning empty, so a synchronous consumer doesn't busy-poll.
+/// Same i16→f32 conversion + invalidation recovery as [`read`].
+pub fn read_blocking(capture: Handle, max_frames: u32, timeout: std::time::Duration) -> Vec<f32> {
+    let mut g = match registry().lock() {
+        Ok(g) => g,
+        Err(_) => return Vec::new(),
+    };
+    let Some(t) = g.1.get_mut(&capture) else { return Vec::new() };
+    let read_i16 = t.read_i16;
+    let fs = t.proxy.frame_size();
+    let mut bytes = vec![0u8; max_frames as usize * fs];
+    let frames = t.proxy.read_blocking(&mut bytes, max_frames as usize, timeout);
+    let invalid = t.proxy.flags_now() & CBLK_INVALID != 0;
+    drop(g);
+
+    if invalid {
+        restore(capture);
+    }
+
+    let n_bytes = frames * fs;
+    if read_i16 {
+        let n = n_bytes / 2;
+        let mut out = vec![0f32; n];
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = i16::from_le_bytes([bytes[i * 2], bytes[i * 2 + 1]]) as f32 / 32768.0;
+        }
+        out
+    } else {
+        let n = n_bytes / 4;
+        let mut out = vec![0f32; n];
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr() as *mut u8, n * 4);
         }

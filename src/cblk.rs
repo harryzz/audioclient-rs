@@ -24,6 +24,9 @@ pub const CBLK_UNDERRUN: i32 = 0x01; // server: output underrun
 pub const CBLK_INVALID: i32 = 0x04; // server invalidated the track → re-create
 pub const CBLK_DISABLED: i32 = 0x08; // server disabled the track after underrun → re-start
 pub const CBLK_OVERRUN: i32 = 0x100; // server: input overrun
+// mFutex event flag: the server (or binderDied/interrupt) ORs this bit in and wakes
+// a client blocked in FUTEX_WAIT; the client clears it before waiting (AudioTrackShared.h).
+pub const CBLK_FUTEX_WAKE: i32 = 1;
 
 // ── `audio_track_cblk_t` field offsets (API 33–35 ABI) ───────────────────────
 // These are the *real* `offsetof()` values of the device's `audio_track_cblk_t`
@@ -35,8 +38,7 @@ pub const CBLK_OVERRUN: i32 = 0x100; // server: input overrun
 pub(crate) const CBLK_SIZE: usize = 232; // sizeof(audio_track_cblk_t)
 const OFF_SERVER: usize = 0; // mServer (u32)
 const OFF_VOLUME_LR: usize = 16; // mVolumeLR (gain_minifloat_packed_t, u32; (right<<16)|left)
-#[allow(dead_code)]
-const OFF_FUTEX: usize = 8; // mFutex (i32) — unused (non-blocking client)
+const OFF_FUTEX: usize = 8; // mFutex (i32) — event flag for blocking obtain (FUTEX_WAIT)
 const OFF_BUFFER_SIZE: usize = 168; // mBufferSizeInFrames (u32)
 const OFF_FLAGS: usize = 176; // mFlags (i32)
 #[allow(dead_code)]
@@ -234,6 +236,63 @@ impl ClientProxy {
         Ok(Buffer { frames: part1, raw, non_contig: avail as usize - part1 })
     }
 
+    /// Like [`obtain_buffer`](Self::obtain_buffer) but, when no frames are available
+    /// (`WouldBlock`), sleeps on the cblk `mFutex` until the server makes progress
+    /// (consumes for output / produces for input) instead of busy-polling, up to
+    /// `timeout`. Mirrors `ClientProxy::obtainBuffer` with a finite timeout: clear the
+    /// wake bit, and if it wasn't already set `FUTEX_WAIT` on the old value; the server
+    /// ORs the bit + wakes on release. A cross-process (shared) futex — the cblk lives
+    /// in shared memory, and `mClientInServer` is false for AudioTrack/AudioRecord.
+    /// Returns `WouldBlock` only if `timeout` elapses with still nothing; other errors
+    /// (`DeadObject`/`NotEnoughData`/`NoInit`) propagate immediately so the caller can
+    /// restore/re-start the track.
+    pub fn obtain_buffer_blocking(
+        &mut self,
+        want: usize,
+        timeout: std::time::Duration,
+    ) -> Result<Buffer, ObtainError> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match self.obtain_buffer(want) {
+                Err(ObtainError::WouldBlock) => {} // empty/full — wait on the futex
+                other => return other,             // got frames, or a real error
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(ObtainError::WouldBlock); // timed out, still nothing
+            }
+            // Clear the wake bit and read the prior value; if no wake was already
+            // pending, block until the value changes (server wake) or the timeout.
+            let old = self.at_i32(OFF_FUTEX).fetch_and(!CBLK_FUTEX_WAKE, Ordering::SeqCst);
+            if old & CBLK_FUTEX_WAKE == 0 {
+                #[cfg(target_os = "android")]
+                {
+                    let ts = libc::timespec {
+                        tv_sec: remaining.as_secs() as libc::time_t,
+                        tv_nsec: remaining.subsec_nanos() as _,
+                    };
+                    let futex_ptr = unsafe { self.cblk.add(OFF_FUTEX) } as *mut i32;
+                    // SAFETY: futex_ptr is the i32 at mFutex in the shared cblk; FUTEX_WAIT
+                    // returns on wake, timeout, or EAGAIN (value already changed) — all of
+                    // which just re-drive the obtain_buffer re-check above.
+                    unsafe {
+                        libc::syscall(
+                            libc::SYS_futex,
+                            futex_ptr,
+                            libc::FUTEX_WAIT,
+                            old & !CBLK_FUTEX_WAKE,
+                            &ts as *const libc::timespec,
+                        );
+                    }
+                }
+                // Off-device there is no server/shared cblk to wake us; sleep briefly so
+                // the retry loop isn't a busy spin (the real futex path is android-only).
+                #[cfg(not(target_os = "android"))]
+                std::thread::sleep(remaining.min(std::time::Duration::from_millis(1)));
+            }
+        }
+    }
+
     /// Commit `frames` of the most recently obtained buffer (advance our cursor +
     /// release barrier). Mirrors `ClientProxy::releaseBuffer`.
     pub fn release_buffer(&mut self, frames: usize) {
@@ -281,6 +340,35 @@ impl ClientProxy {
         done
     }
 
+    /// Blocking output write: like [`write`](Self::write) but waits on the cblk futex
+    /// when the ring is full (server hasn't drained yet) instead of returning short,
+    /// until all frames are written or `timeout` elapses. Returns frames written.
+    pub fn write_blocking(&mut self, data: &[u8], timeout: std::time::Duration) -> usize {
+        debug_assert!(self.is_out);
+        let total = data.len() / self.frame_size;
+        let mut done = 0;
+        let deadline = std::time::Instant::now() + timeout;
+        while done < total {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() { break; }
+            let b = match self.obtain_buffer_blocking(total - done, remaining) {
+                Ok(b) if b.frames > 0 => b,
+                _ => break, // timeout or a real error (caller checks flags/restores)
+            };
+            let n = b.frames;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    data.as_ptr().add(done * self.frame_size),
+                    b.raw,
+                    n * self.frame_size,
+                );
+            }
+            self.release_buffer(n);
+            done += n;
+        }
+        done
+    }
+
     /// Input convenience: read up to `max_frames` interleaved PCM frames out of the
     /// ring into `out` (which must hold `max_frames·frame_size` bytes); returns
     /// frames read.
@@ -290,6 +378,35 @@ impl ClientProxy {
         let mut done = 0;
         while done < cap {
             let b = match self.obtain_buffer(cap - done) {
+                Ok(b) if b.frames > 0 => b,
+                _ => break,
+            };
+            let n = b.frames;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    b.raw as *const u8,
+                    out.as_mut_ptr().add(done * self.frame_size),
+                    n * self.frame_size,
+                );
+            }
+            self.release_buffer(n);
+            done += n;
+        }
+        done
+    }
+
+    /// Blocking input read: like [`read`](Self::read) but waits on the cblk futex when
+    /// the ring is empty (server hasn't captured yet) instead of returning short, until
+    /// `max_frames` are read or `timeout` elapses. Returns frames read.
+    pub fn read_blocking(&mut self, out: &mut [u8], max_frames: usize, timeout: std::time::Duration) -> usize {
+        debug_assert!(!self.is_out);
+        let cap = (out.len() / self.frame_size).min(max_frames);
+        let mut done = 0;
+        let deadline = std::time::Instant::now() + timeout;
+        while done < cap {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() { break; }
+            let b = match self.obtain_buffer_blocking(cap - done, remaining) {
                 Ok(b) if b.frames > 0 => b,
                 _ => break,
             };
