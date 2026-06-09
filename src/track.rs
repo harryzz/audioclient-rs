@@ -586,6 +586,14 @@ pub fn frame_count(track: Handle) -> u32 {
     with_proxy(track, |p| p.frame_count() as u32).unwrap_or(0)
 }
 
+/// XRUN telemetry the server keeps in the cblk: `(underrun_frames, underrun_count)` —
+/// cumulative frames the mixer wanted but the client hadn't supplied, and distinct
+/// underrun occurrences. Output tracks only; `(0, 0)` if invalid. Lets a consumer
+/// quantify playback glitches (vs grepping `out_write underrun` from logcat).
+pub fn underruns(track: Handle) -> (u32, u32) {
+    with_proxy(track, |p| p.underruns()).unwrap_or((0, 0))
+}
+
 /// System-level microphone mute (`IAudioFlingerService.setMicMute`) — the HAL stops
 /// capturing (all record streams read silence). Global, not per-track; the phone-call
 /// mute semantic.

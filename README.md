@@ -48,8 +48,10 @@ lives in the host's `IAudioPolicyService` path (`audio_policy_impl.rs`). Status 
 
 ### Tier 2 — media-framework features ⏳ barely started
 - `setPlaybackRateParameters` (speed + pitch/time-stretch) — playback speed/podcasts. ⏳
-- **cblk telemetry** — `pending_frames` (rear−front) ✅, `frame_count` (ring capacity) ✅;
-  `mUnderrunFrames`/`mUnderrunCount` XRUN metrics ⏳ (would quantify HAL `out_write underrun`).
+- **cblk telemetry** — `pending_frames` (rear−front) ✅, `frame_count` (ring capacity) ✅,
+  **`underruns()` → `(mUnderrunFrames, mUnderrunCount)` ✅** (XRUN metrics; quantifies playback
+  glitches without grepping HAL `out_write underrun`. wart's output pump logs them per track —
+  device-verified `xrun_frames=0` while the jitter buffer keeps the ring full).
 - Dynamic sample rate (cblk `mSampleRate`) — resampling. ⏳
 - `getDualMonoMode`/`setDualMonoMode`, `setAudioDescriptionMixLevel` — accessibility. ⏳
 - `selectPresentation` — MPEG-H/AC-4 presentation selection. ⏳

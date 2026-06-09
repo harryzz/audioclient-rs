@@ -43,6 +43,10 @@ const OFF_FLAGS: usize = 176; // mFlags (i32)
 const OFF_STATE: usize = 180; // mState (atomic i32)
 const OFF_FRONT: usize = 184; // u.mStreaming.mFront (i32) — consumer cursor
 const OFF_REAR: usize = 188; // u.mStreaming.mRear (i32)  — producer cursor
+// u.mStreaming continues with mFlush(192), mStop(196), then the XRUN counters the
+// server (mixer) bumps — both consecutive u32 (AudioTrackShared.h, ABI-confirmed).
+const OFF_UNDERRUN_FRAMES: usize = 200; // u.mStreaming.mUnderrunFrames — frames the server wanted but the client hadn't provided
+const OFF_UNDERRUN_COUNT: usize = 204; // u.mStreaming.mUnderrunCount — distinct underrun occurrences
 
 /// Why `obtain_buffer` returned no buffer. Mirrors the relevant `ClientProxy`
 /// status codes.
@@ -135,6 +139,17 @@ impl ClientProxy {
 
     /// Current control-block flags (`CBLK_*`).
     pub fn flags_now(&self) -> i32 { self.flags().load(Ordering::Acquire) }
+
+    /// XRUN telemetry the server maintains in the cblk: `(underrun_frames,
+    /// underrun_count)` — cumulative frames the mixer wanted but the client hadn't
+    /// provided, and the number of distinct underrun occurrences. Output tracks only
+    /// (the server is the consumer); meaningless/zero for capture.
+    pub fn underruns(&self) -> (u32, u32) {
+        (
+            self.at_u32(OFF_UNDERRUN_FRAMES).load(Ordering::Acquire),
+            self.at_u32(OFF_UNDERRUN_COUNT).load(Ordering::Acquire),
+        )
+    }
 
     /// Frames currently buffered in the ring (`rear − front`): for output, written but
     /// not yet consumed by the mixer; for input, captured but not yet read. `0` if the
