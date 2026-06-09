@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::{Mutex, OnceLock};
 
-use crate::cblk::ClientProxy;
+use crate::cblk::{ClientProxy, CBLK_DISABLED, CBLK_INVALID};
 use crate::{Handle, InputConfig, OutputConfig};
 
 use crate::aidl::android::media::{
@@ -55,6 +55,14 @@ enum Endpoint {
     In(rsbinder::Strong<dyn IAudioRecord>),
 }
 
+/// The stream's open params, retained so the track can be transparently re-created if
+/// the server invalidates it (`CBLK_INVALID` — e.g. an output device/route change).
+#[derive(Clone, Copy)]
+enum Cfg {
+    Out(OutputConfig),
+    In(InputConfig),
+}
+
 /// One mmap'd shared region, kept alive (with its fd) for the stream's lifetime and
 /// unmapped on drop. Output = one region (cblk + buffer contiguous). Capture = the
 /// cblk region plus, when the server hands one back, a separate buffers region.
@@ -78,6 +86,10 @@ struct Track {
     /// Capture wire format is 16-bit PCM (the mic input profile); `read` converts it
     /// to f32. Output tracks are f32 (`false`).
     read_i16: bool,
+    /// Open params, for re-creating on server invalidation.
+    cfg: Cfg,
+    /// Whether `start` has been called (so a re-created track resumes).
+    started: bool,
 }
 // SAFETY: the mmap pointers are stable for the Track's lifetime; access is serialized
 // through the registry mutex + a single client thread (the AudioFlinger ring contract).
@@ -276,7 +288,7 @@ pub fn open_output(cfg: OutputConfig) -> Handle {
         return 0;
     }
 
-    match map_track(binder, frame_count, frame_size, /*is_out=*/ true) {
+    match map_track(binder, frame_count, frame_size, /*is_out=*/ true, Cfg::Out(cfg)) {
         Some(t) => {
             let h = insert(t);
             log::info!(
@@ -295,6 +307,7 @@ fn map_track(
     frame_count: usize,
     frame_size: usize,
     is_out: bool,
+    cfg: Cfg,
 ) -> Option<Track> {
     let region = match binder.r#getCblk() {
         Ok(Some(r)) => r,
@@ -313,13 +326,32 @@ fn map_track(
     let buffers = unsafe { base.add(crate::cblk::CBLK_SIZE) };
     let proxy = ClientProxy::new(base, crate::cblk::CBLK_SIZE, buffers, frame_count, frame_size, is_out);
 
-    Some(Track { _binder: Endpoint::Out(binder), _maps: vec![mapping], proxy, read_i16: false })
+    Some(Track { _binder: Endpoint::Out(binder), _maps: vec![mapping], proxy, read_i16: false, cfg, started: false })
 }
 
 pub fn write(track: Handle, pcm: &[f32]) -> usize {
     // f32 little-endian == native bytes on aarch64.
     let bytes = unsafe { std::slice::from_raw_parts(pcm.as_ptr() as *const u8, std::mem::size_of_val(pcm)) };
-    with_proxy(track, |p| p.write(bytes)).unwrap_or(0)
+    let mut done = with_proxy(track, |p| p.write(bytes)).unwrap_or(0);
+
+    // If the write stopped short because the server invalidated the track
+    // (CBLK_INVALID — output route/device change) or disabled it after a sustained
+    // underrun (CBLK_DISABLED), recover once and write the remainder.
+    let fs = with_proxy(track, |p| p.frame_size()).unwrap_or(0);
+    if fs != 0 && done < bytes.len() / fs {
+        let flags = with_proxy(track, |p| p.flags_now()).unwrap_or(0);
+        let recovered = if flags & CBLK_INVALID != 0 {
+            restore(track)
+        } else if flags & CBLK_DISABLED != 0 {
+            start(track) // re-enable; the ring is intact
+        } else {
+            false
+        };
+        if recovered {
+            done += with_proxy(track, |p| p.write(&bytes[done * fs..])).unwrap_or(0);
+        }
+    }
+    done
 }
 
 pub fn open_input(cfg: InputConfig) -> Handle {
@@ -393,7 +425,10 @@ pub fn open_input(cfg: InputConfig) -> Handle {
     let proxy = ClientProxy::new(
         cblk_base, crate::cblk::CBLK_SIZE, buffers, frame_count, frame_size, /*is_out=*/ false,
     );
-    let h = insert(Track { _binder: Endpoint::In(record), _maps: maps, proxy, read_i16: true });
+    let h = insert(Track {
+        _binder: Endpoint::In(record), _maps: maps, proxy, read_i16: true,
+        cfg: Cfg::In(cfg), started: false,
+    });
     log::info!(
         "audioclient: input record {h} ready — frameCount={frame_count} rate={} ch={channels} source={}",
         resp.r#sampleRate, cfg.source,
@@ -411,7 +446,14 @@ pub fn read(capture: Handle, max_frames: u32) -> Vec<f32> {
     let fs = t.proxy.frame_size();
     let mut bytes = vec![0u8; max_frames as usize * fs];
     let frames = t.proxy.read(&mut bytes, max_frames as usize);
+    let invalid = t.proxy.flags_now() & CBLK_INVALID != 0;
     drop(g);
+
+    // Server invalidated the record (mic device/route change) — re-create it so the
+    // next read uses a fresh ring.
+    if invalid {
+        restore(capture);
+    }
 
     let n_bytes = frames * fs;
     if read_i16 {
@@ -434,7 +476,9 @@ pub fn read(capture: Handle, max_frames: u32) -> Vec<f32> {
 }
 
 pub fn start(track: Handle) -> bool {
-    with_endpoint(track, |e| match e {
+    let Some(mut g) = registry().lock().ok() else { return false };
+    let Some(t) = g.1.get_mut(&track) else { return false };
+    let ok = match &t._binder {
         Endpoint::Out(b) => match b.r#start() {
             Ok(0) => true,
             other => { log::warn!("audioclient: IAudioTrack.start {other:?}"); false }
@@ -445,8 +489,11 @@ pub fn start(track: Handle) -> bool {
             Ok(()) => true,
             Err(e) => { log::warn!("audioclient: IAudioRecord.start {e:?}"); false }
         },
-    })
-    .unwrap_or(false)
+    };
+    if ok {
+        t.started = true;
+    }
+    ok
 }
 
 pub fn stop(track: Handle) -> bool {
@@ -482,9 +529,49 @@ pub fn close(track: Handle) {
     drop(removed);
 }
 
-pub fn set_volume(_track: Handle, _level: f32) {
-    // TODO: AudioTrackClientProxy::setVolumeLR (mVolumeLR in the cblk) or the
-    // server-side setVolume; not wired yet.
+/// Re-create a track the server invalidated (`CBLK_INVALID` — e.g. an output
+/// device/route change or an audioserver restart). Re-opens with the same config and
+/// swaps the fresh binder/mappings/proxy into the existing handle (so the caller's
+/// handle stays valid), then resumes if it was playing.
+fn restore(handle: Handle) -> bool {
+    let (cfg, started) = match registry().lock() {
+        Ok(g) => match g.1.get(&handle) {
+            Some(t) => (t.cfg, t.started),
+            None => return false,
+        },
+        Err(_) => return false,
+    };
+    // Re-open (fresh handle) outside the lock, then move its guts into the old handle.
+    let new_h = match cfg {
+        Cfg::Out(c) => open_output(c),
+        Cfg::In(c) => open_input(c),
+    };
+    if new_h == 0 {
+        log::warn!("audioclient: restore({handle}) re-open failed");
+        return false;
+    }
+    {
+        let Some(mut g) = registry().lock().ok() else { return false };
+        let Some(fresh) = g.1.remove(&new_h) else { return false };
+        match g.1.get_mut(&handle) {
+            Some(t) => {
+                t._binder = fresh._binder;
+                t._maps = fresh._maps;
+                t.proxy = fresh.proxy;
+                t.read_i16 = fresh.read_i16;
+            }
+            None => return false,
+        }
+    }
+    log::info!("audioclient: restored track {handle} after invalidation");
+    if started {
+        start(handle);
+    }
+    true
+}
+
+pub fn set_volume(track: Handle, level: f32) {
+    with_proxy(track, |p| p.set_volume(level));
 }
 
 pub fn set_output_device(_track: Handle, _port_id: i32) -> bool {

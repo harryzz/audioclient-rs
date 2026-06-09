@@ -34,6 +34,7 @@ pub const CBLK_OVERRUN: i32 = 0x100; // server: input overrun
 // cblk + 1`), independent of how the kernel sized the shared region.
 pub(crate) const CBLK_SIZE: usize = 232; // sizeof(audio_track_cblk_t)
 const OFF_SERVER: usize = 0; // mServer (u32)
+const OFF_VOLUME_LR: usize = 16; // mVolumeLR (gain_minifloat_packed_t, u32; (right<<16)|left)
 #[allow(dead_code)]
 const OFF_FUTEX: usize = 8; // mFutex (i32) — unused (non-blocking client)
 const OFF_BUFFER_SIZE: usize = 168; // mBufferSizeInFrames (u32)
@@ -134,6 +135,15 @@ impl ClientProxy {
 
     /// Current control-block flags (`CBLK_*`).
     pub fn flags_now(&self) -> i32 { self.flags().load(Ordering::Acquire) }
+
+    /// Per-track gain `0.0..=1.0` written straight into the cblk `mVolumeLR`
+    /// (`AudioTrackClientProxy::setVolumeLR` — the field the MixerThread reads;
+    /// no binder call). Output only; the mixer ignores it for capture.
+    pub fn set_volume(&self, level: f32) {
+        let g = gain_from_float(level) as u32;
+        // gain_minifloat_pack(left, right) == (right << 16) | left; same gain both.
+        self.at_u32(OFF_VOLUME_LR).store((g << 16) | g, Ordering::Release);
+    }
 
     /// Obtain up to `want` contiguous frames (writable for output / readable for
     /// input) without blocking. Mirrors `ClientProxy::obtainBuffer` with a zero
@@ -279,6 +289,50 @@ fn roundup(n: usize) -> usize {
     if n <= 1 { 1 } else { n.next_power_of_two() }
 }
 
+/// `v = mantissa * 2^exp` with `mantissa ∈ [0.5, 1)` (libm `frexpf`), for normal
+/// finite `v > 0` (the only inputs `gain_from_float` passes). Pure Rust (no libc, so
+/// the desktop unit tests build).
+fn frexp(v: f32) -> (f32, i32) {
+    let bits = v.to_bits();
+    let exp_field = ((bits >> 23) & 0xff) as i32;
+    // value = (1+frac)·2^(exp_field-127); frexp wants m∈[0.5,1) → set exp field to 126
+    // (2^-1) so m = (1+frac)/2, and exp = exp_field-126.
+    let mantissa = f32::from_bits((bits & 0x807f_ffff) | (126 << 23));
+    (mantissa, exp_field - 126)
+}
+
+/// Port of AOSP `audio_utils` `gain_from_float` (system/media/audio_utils/minifloat.c):
+/// a 16-bit gain minifloat (3-bit excess-6 exponent, 13-bit mantissa). Unity → 0xE000.
+fn gain_from_float(v: f32) -> u16 {
+    const EXPONENT_BITS: i32 = 3;
+    const EXPONENT_MAX: i32 = (1 << EXPONENT_BITS) - 1; // 7
+    const EXCESS: i32 = (1 << EXPONENT_BITS) - 2; // 6
+    const MANTISSA_BITS: i32 = 13;
+    const MANTISSA_MAX: i32 = (1 << MANTISSA_BITS) - 1; // 8191
+    const HIDDEN_BIT: i32 = 1 << MANTISSA_BITS; // 8192
+    const ONE_FLOAT: f32 = (1 << (MANTISSA_BITS + 1)) as f32; // 16384.0
+    const MINIFLOAT_MAX: u16 = ((EXPONENT_MAX << MANTISSA_BITS) | MANTISSA_MAX) as u16; // 0xFFFF
+
+    if v <= 0.0 {
+        return 0;
+    }
+    let (r, mut exp) = frexp(v);
+    exp += EXCESS;
+    if exp > EXPONENT_MAX {
+        return MINIFLOAT_MAX;
+    }
+    if -exp >= MANTISSA_BITS {
+        return 0;
+    }
+    let mantissa = (r * ONE_FLOAT) as i32;
+    let val = if exp > 0 {
+        (exp << MANTISSA_BITS) | (mantissa & !HIDDEN_BIT)
+    } else {
+        (mantissa >> (1 - exp)) & MANTISSA_MAX
+    };
+    val as u16
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,6 +433,15 @@ mod tests {
         let mut p = f.proxy(false);
         let mut out = vec![0u8; 64 * 2];
         assert_eq!(p.read(&mut out, 1000), 10);
+    }
+
+    #[test]
+    fn gain_minifloat_matches_aosp() {
+        assert_eq!(gain_from_float(1.0), 0xE000); // GAIN_MINIFLOAT_UNITY
+        assert_eq!(gain_from_float(0.0), 0);
+        assert_eq!(gain_from_float(-1.0), 0);
+        assert_eq!(gain_from_float(0.5), 0xC000); // exp one below unity
+        assert_eq!(gain_from_float(2.0), 0xFFFF); // clamps to MINIFLOAT_MAX
     }
 
     #[test]
