@@ -85,6 +85,9 @@ pub fn set_volume(track: Handle, level: f32) { imp::set_volume(track, level) }
 pub fn set_output_device(track: Handle, port_id: i32) -> bool { imp::set_output_device(track, port_id) }
 /// `(framePosition, nanoTime)` from `IAudioTrack.getTimestamp`, for the clock model.
 pub fn get_timestamp(track: Handle) -> Option<(i64, i64)> { imp::get_timestamp(track) }
+/// Frames currently buffered in the ring (output: written-not-consumed; input:
+/// captured-not-read). `0` if invalid.
+pub fn pending_frames(track: Handle) -> u32 { imp::pending_frames(track) }
 /// Diagnostic: send several `createTrack` request variants and log which one the
 /// server accepts (isolates a rejected field). Temporary tooling; Android-only.
 pub fn probe_matrix() { imp::probe_matrix() }
@@ -123,5 +126,6 @@ mod imp {
     pub fn set_volume(_track: Handle, _level: f32) {}
     pub fn set_output_device(_track: Handle, _port_id: i32) -> bool { false }
     pub fn get_timestamp(_track: Handle) -> Option<(i64, i64)> { None }
+    pub fn pending_frames(_track: Handle) -> u32 { 0 }
     pub fn probe_matrix() {}
 }

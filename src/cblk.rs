@@ -136,6 +136,16 @@ impl ClientProxy {
     /// Current control-block flags (`CBLK_*`).
     pub fn flags_now(&self) -> i32 { self.flags().load(Ordering::Acquire) }
 
+    /// Frames currently buffered in the ring (`rear − front`): for output, written but
+    /// not yet consumed by the mixer; for input, captured but not yet read. `0` if the
+    /// counters look corrupt.
+    pub fn pending_frames(&self) -> u32 {
+        let front = self.front().load(Ordering::Acquire);
+        let rear = self.rear().load(Ordering::Acquire);
+        let filled = rear.wrapping_sub(front);
+        if (0..=self.frame_count as i32).contains(&filled) { filled as u32 } else { 0 }
+    }
+
     /// Per-track gain `0.0..=1.0` written straight into the cblk `mVolumeLR`
     /// (`AudioTrackClientProxy::setVolumeLR` — the field the MixerThread reads;
     /// no binder call). Output only; the mixer ignores it for capture.

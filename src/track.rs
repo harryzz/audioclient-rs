@@ -574,6 +574,10 @@ pub fn set_volume(track: Handle, level: f32) {
     with_proxy(track, |p| p.set_volume(level));
 }
 
+pub fn pending_frames(track: Handle) -> u32 {
+    with_proxy(track, |p| p.pending_frames()).unwrap_or(0)
+}
+
 pub fn set_output_device(_track: Handle, _port_id: i32) -> bool {
     // TODO: IAudioFlingerService has no per-track setOutputDevice; route via
     // IAudioPolicyService (host policy path) instead.
