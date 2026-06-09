@@ -88,6 +88,9 @@ pub fn get_timestamp(track: Handle) -> Option<(i64, i64)> { imp::get_timestamp(t
 /// Frames currently buffered in the ring (output: written-not-consumed; input:
 /// captured-not-read). `0` if invalid.
 pub fn pending_frames(track: Handle) -> u32 { imp::pending_frames(track) }
+/// The ring's total capacity in frames (the `frameCount` the server granted at
+/// `open_output`/`open_input`). A pump must size its ring-fill target to this. `0` if invalid.
+pub fn frame_count(track: Handle) -> u32 { imp::frame_count(track) }
 /// System-level mic mute (`IAudioFlingerService.setMicMute`): the HAL stops capturing
 /// (global — all record streams read silence).
 pub fn set_mic_mute(muted: bool) { imp::set_mic_mute(muted) }
@@ -130,6 +133,7 @@ mod imp {
     pub fn set_output_device(_track: Handle, _port_id: i32) -> bool { false }
     pub fn get_timestamp(_track: Handle) -> Option<(i64, i64)> { None }
     pub fn pending_frames(_track: Handle) -> u32 { 0 }
+    pub fn frame_count(_track: Handle) -> u32 { 0 }
     pub fn set_mic_mute(_muted: bool) {}
     pub fn probe_matrix() {}
 }

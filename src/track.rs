@@ -578,6 +578,14 @@ pub fn pending_frames(track: Handle) -> u32 {
     with_proxy(track, |p| p.pending_frames()).unwrap_or(0)
 }
 
+/// The ring's total capacity in frames (`frameCount` the server granted). A host-side
+/// jitter buffer/pump must size its fill target to this — the AudioFlinger mixer pulls
+/// in ~half-ring (`notificationFrames`) chunks and removes the track on a sustained
+/// underrun, so keeping the ring only fractionally full guarantees removal. `0` if invalid.
+pub fn frame_count(track: Handle) -> u32 {
+    with_proxy(track, |p| p.frame_count() as u32).unwrap_or(0)
+}
+
 /// System-level microphone mute (`IAudioFlingerService.setMicMute`) — the HAL stops
 /// capturing (all record streams read silence). Global, not per-track; the phone-call
 /// mute semantic.
