@@ -267,8 +267,8 @@ pub fn open_output(cfg: OutputConfig) -> Handle {
         r#speed: 1.0,
         r#audioTrackCallback: Some(BnAudioTrackCallback::new_async_binder(NoopCallback, CbRuntime)),
         r#opPackageName: String::new(),
-        r#flags: 0, // AUDIO_OUTPUT_FLAG_NONE
-        r#frameCount: 0,
+        r#flags: cfg.flags,                   // AUDIO_OUTPUT_FLAG_* (DEEP_BUFFER for low-power)
+        r#frameCount: cfg.frame_count as i64, // requested ring size (0 = server default)
         r#notificationFrameCount: 0,
         r#selectedDeviceId: 0,
         r#sessionId: AUDIO_SESSION_ALLOCATE,

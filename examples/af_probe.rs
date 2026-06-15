@@ -19,6 +19,8 @@ fn main() {
         channels: 2,
         usage: 1,        // AUDIO_USAGE_MEDIA
         content_type: 2, // AUDIO_CONTENT_TYPE_MUSIC
+        flags: 0,
+        frame_count: 0,
     });
     if h == 0 {
         eprintln!("af-probe: open_output FAILED (see logcat tag 'audioclient')");

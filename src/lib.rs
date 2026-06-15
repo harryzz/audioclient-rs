@@ -42,6 +42,13 @@ pub struct OutputConfig {
     pub usage: i32,
     /// `AUDIO_CONTENT_TYPE_*` (e.g. MUSIC=2, SPEECH=1).
     pub content_type: i32,
+    /// `AUDIO_OUTPUT_FLAG_*` bitmask. 0 = NONE (normal mixer); 0x8 = DEEP_BUFFER
+    /// (POWER_SAVING — a mixer that wakes less often, so the client can write
+    /// seconds ahead and sleep between refills); 0x4 = FAST.
+    pub flags: i32,
+    /// Requested ring size in frames (0 = server default, ~80 ms). A large value
+    /// pairs with DEEP_BUFFER for low-power background playback.
+    pub frame_count: u32,
 }
 
 /// Capture stream intent.
